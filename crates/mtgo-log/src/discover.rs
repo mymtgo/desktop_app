@@ -193,11 +193,13 @@ fn wine_roots(user_homes: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// The log player's folder, then the Wine prefixes of the Mac wrappers. The
-/// user folder inside a prefix is the OS user, or `crossover` in CrossOver.
+/// user folder inside a prefix is the OS user, `crossover` in CrossOver, or
+/// `mtgo` in Unearth MTGO.
 fn mac_roots(home: &Path, user: Option<&str>) -> Vec<PathBuf> {
     let mut roots = vec![home.join(MAC_DEV_FOLDER)];
     let mut users: Vec<String> = user.map(str::to_string).into_iter().collect();
     push_unique(&mut users, "crossover");
+    push_unique(&mut users, "mtgo");
     roots.extend(wine_roots(prefix_user_homes(
         &mac_wine_prefixes(home),
         &users,
@@ -206,8 +208,8 @@ fn mac_roots(home: &Path, user: Option<&str>) -> Vec<PathBuf> {
 }
 
 /// Plain Wine (and the Game Porting Toolkit), CrossOver bottles, Whisky
-/// bottles, MTGO-OSX prefixes (one per architecture), and the prefixes inside
-/// Sikarugir and Kegworks wrapper apps.
+/// bottles, MTGO-OSX prefixes (one per architecture), the Unearth MTGO
+/// prefix, and the prefixes inside Sikarugir and Kegworks wrapper apps.
 fn mac_wine_prefixes(home: &Path) -> Vec<PathBuf> {
     let mut prefixes = vec![home.join(".wine")];
     prefixes.extend(children(&under(
@@ -227,6 +229,10 @@ fn mac_wine_prefixes(home: &Path) -> Vec<PathBuf> {
         home,
         &["Library", "Application Support", "MTGO-OSX", "Prefixes"],
     )));
+    prefixes.push(under(
+        home,
+        &["Library", "Application Support", "Unearth MTGO", "prefix"],
+    ));
     for wrappers in ["Sikarugir", "Kegworks"] {
         for app in children(&under(home, &["Applications", wrappers])) {
             prefixes.push(under(&app, &["Contents", "SharedSupport", "prefix"]));
@@ -444,8 +450,13 @@ mod tests {
             "Library/Application Support/MTGO-OSX/Prefixes/arm64/drive_c/users/someone/AppData/Local/Apps/2.0/51OP3ZAG.L94/HR8B38VY.LVG/mtgo..tion_a2d3b1cd60f98833_0003.0004_bf4bfe5c26d706f6/Logs/mtgo.log",
             b"x",
         );
+        // Unearth MTGO: one prefix, Windows user `mtgo` (its developer, 2026-11-30).
+        let unearth = dir.write(
+            &format!("Library/Application Support/Unearth MTGO/prefix/drive_c/users/mtgo/{DEEP}"),
+            b"x",
+        );
         let mut expected = vec![
-            player, wine, crossover, whisky, sikarugir, kegworks, mtgo_osx,
+            player, wine, crossover, whisky, sikarugir, kegworks, mtgo_osx, unearth,
         ];
         expected.sort();
         let mut found = detect(&env(Platform::MacOs, dir.path()), &[]).logs;

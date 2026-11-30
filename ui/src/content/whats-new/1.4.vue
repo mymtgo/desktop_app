@@ -68,6 +68,8 @@ const groups = [
       '1.4.1: card stats mark Seen and sideboard numbers as estimated for imported matches that only have MTGO\'s game log.',
       '1.4.1: anonymous usage also counts the days, weeks and months the app is used and how long ago it was installed, still with no identifier.',
       '1.4.2: matches reported while you are signed out of MyMTGO are now sent again when you sign back in, so they count on your profile.',
+      '1.4.3: the Wrapped banned card includes the 30 November Pioneer and Modern bans.',
+      '1.4.3: on a Mac, MTGO running under Unearth MTGO is found automatically.',
     ],
   },
   {

@@ -19,12 +19,18 @@ describe('the Wrapped card words', () => {
     expect(year?.winners.filter((part) => typeof part !== 'string')).toHaveLength(4)
   })
 
-  it('the banned card lists each card once with every format it left', () => {
+  it('the banned card shows one tile per ban, newest month first', () => {
     const shown = view({ kind: 'banned' })
     expect(shown.title).toBe('A moment of silence...')
     const cards = shown.visual?.kind === 'banned' ? shown.visual.cards : []
-    expect(cards.find((card) => card.name === 'The Fantasticar')?.formats).toEqual(['Legacy', 'Vintage (restricted)'])
-    expect(cards.find((card) => card.name === 'Lotus Field')).toEqual({ name: 'Lotus Field', formats: ['Modern'], date: '2026-05-18' })
+    const dates = cards.map((card) => card.date)
+    expect(dates).toEqual([...dates].sort().reverse())
+    expect(cards[0]).toEqual({ name: 'Wildgrowth Walker', format: 'Pioneer', date: '2026-11-30' })
+    expect(cards.filter((card) => card.name === 'Badgermole Cub')).toEqual([
+      { name: 'Badgermole Cub', format: 'Pioneer', date: '2026-11-30' },
+      { name: 'Badgermole Cub', format: 'Standard', date: '2026-08-10' },
+    ])
+    expect(cards.filter((card) => card.name === 'The Fantasticar').map((card) => card.format)).toEqual(['Legacy', 'Vintage (restricted)'])
   })
 
   it('the numbers card shows matches, games, hours and days as figures under the activity grid', () => {

@@ -8,8 +8,8 @@ import { setReleases, type SetRelease } from '@/lib/wrapped/sets'
  */
 export type BanChange = { format: string; cards: string[]; date: string; restricted?: boolean }
 
-/** A banned card with every format it left and when it first went, as shown under its image. */
-export type BannedCard = { name: string; formats: string[]; date: string }
+/** One ban as a tile: the card, the format it left and when, as shown under its image. */
+export type BannedCard = { name: string; format: string; date: string }
 
 /** The winners sentence: plain text and winning decks (never players), in order. */
 export type WinnersPart = string | { deck: string }
@@ -23,7 +23,8 @@ export type MagicYear = {
 const YEARS: Record<number, Omit<MagicYear, 'sets'>> = {
   // Winners: magic.gg coverage of the three Pro Tours and World
   // Championship 32. Banned and restricted: magic.wizards.com, 18 May,
-  // 29 Jun and 10 Aug 2026 (MTGO formats only).
+  // 29 Jun, 10 Aug and 30 Nov 2026 (MTGO formats only, so not Timeless or
+  // Brawl; unbans are left out).
   2026: {
     winners: [
       { deck: 'Dimir Excruciator' },
@@ -38,7 +39,9 @@ const YEARS: Record<number, Omit<MagicYear, 'sets'>> = {
     bans: [
       { format: 'Standard', cards: ['Badgermole Cub', "Stormchaser's Talent", 'Gran-Gran'], date: '2026-08-10' },
       { format: 'Pioneer', cards: ['Cori-Steel Cutter'], date: '2026-05-18' },
+      { format: 'Pioneer', cards: ['Wildgrowth Walker', 'Badgermole Cub', 'Academic Dispute', 'Monstrous Rage'], date: '2026-11-30' },
       { format: 'Modern', cards: ["Phlage, Titan of Fire's Fury", 'Lotus Field'], date: '2026-05-18' },
+      { format: 'Modern', cards: ['Basking Broodscale', 'Malevolent Rumble'], date: '2026-11-30' },
       { format: 'Legacy', cards: ['Undercity Informer', 'Candelabra of Tawnos', 'The Fantasticar'], date: '2026-08-10' },
       { format: 'Vintage', cards: ['The Fantasticar'], date: '2026-08-10', restricted: true },
       { format: 'Pauper', cards: ['Seeker of Skybreak'], date: '2026-06-29' },
@@ -51,19 +54,17 @@ export function magicYear(year: number): MagicYear {
   return { sets: setReleases(year), ...facts }
 }
 
-/** Each banned card once, in announcement order, with all its formats. */
+/**
+ * Every ban as its own tile, newest first: a card banned in two formats shows
+ * twice, each with its own format and month. Bans from the same day keep
+ * their listed order.
+ */
 export function bannedCards(year: number): BannedCard[] {
   const out: BannedCard[] = []
   for (const ban of magicYear(year).bans) {
     const format = ban.restricted ? `${ban.format} (restricted)` : ban.format
-    for (const name of ban.cards) {
-      const known = out.find((card) => card.name === name)
-      if (known) {
-        known.formats.push(format)
-        if (ban.date < known.date) known.date = ban.date
-      }
-      else out.push({ name, formats: [format], date: ban.date })
-    }
+    for (const name of ban.cards) out.push({ name, format, date: ban.date })
   }
-  return out
+  // Array sort is stable, so same-day bans keep their order.
+  return out.sort((a, b) => b.date.localeCompare(a.date))
 }

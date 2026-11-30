@@ -60,9 +60,13 @@ describe('a Wrapped card', () => {
     expect(textOf(mounted.root)).toContain('Simic Neoform')
   })
 
-  it('the banned card shows each banned card with its formats', () => {
+  it('the banned card groups a tile per ban under month headings, newest first', () => {
     const mounted = mount(TEST_BUNDLES.medium, 'banned')
-    expect(findAll(mounted.root, (node) => hasClass(node, 'wrapped-banned-card'))).toHaveLength(10)
+    expect(findAll(mounted.root, (node) => hasClass(node, 'wrapped-banned-card'))).toHaveLength(17)
+    const months = findAll(mounted.root, (node) => hasClass(node, 'wrapped-banned-month'))
+    expect(months.map((month) => textOf(findAll(month, (node) => node.tag === 'h3')[0]).trim())).toEqual(['November', 'August', 'June', 'May'])
+    const formats = findAll(months[0], (node) => hasClass(node, 'wrapped-banned-format')).map((node) => textOf(node).trim())
+    expect(formats).toEqual(['Pioneer', 'Pioneer', 'Pioneer', 'Pioneer', 'Modern', 'Modern'])
     expect(textOf(mounted.root)).toContain('Vintage (restricted)')
   })
 
