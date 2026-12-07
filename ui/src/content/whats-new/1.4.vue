@@ -4,7 +4,7 @@ import { Bug, LifeBuoy, PanelsTopLeft, Plug, Sparkles, TrendingUp, Wrench } from
 // What's new in 1.4: the event overlay for Challenges and other Swiss events,
 // the win rate trend and MyMTGO Wrapped. It ships on edge as 1.4.0-rc.N first. Grouped, one
 // sentence a point. 1.4.1 adds a Fixes group: #897, #898, #900, #901 and #899;
-// 1.4.2 adds #904.
+// 1.4.2 adds #904; 1.4.4 adds #912 and the Endstep extension 1.0.4 (#913).
 
 // Data, not markup: a long static list compiles to one static block, which
 // the test renderer cannot mount.
@@ -70,6 +70,8 @@ const groups = [
       '1.4.2: matches reported while you are signed out of MyMTGO are now sent again when you sign back in, so they count on your profile.',
       '1.4.3: the Wrapped banned card includes the 30 November Pioneer and Modern bans.',
       '1.4.3: on a Mac, MTGO running under Unearth MTGO is found automatically.',
+      '1.4.4: a deck\'s Tournaments tab names playoff rounds (QF, SF, Final) instead of a round number, and shows your finish under the record, such as Top 8 · 5th.',
+      '1.4.4: Endstep matches are recorded again once your browser extension updates to 1.0.4. Since Endstep moved its game connections, matches showed as Abandoned with no games.',
     ],
   },
   {

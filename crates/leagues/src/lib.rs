@@ -75,6 +75,6 @@ pub use numbers::{
 };
 pub use odds::{FinishOdds, MINIMUM_LEAGUE_MATCHES, OddsSource, finish_odds, win_probability};
 pub use tournament::{
-    DeckVersionDate, TournamentInput, TournamentMatch, TournamentMatchRow, TournamentRun,
-    tournament_name, tournament_run,
+    DeckVersionDate, RoundStage, TournamentInput, TournamentMatch, TournamentMatchRow,
+    TournamentRun, round_stage, tournament_name, tournament_run,
 };

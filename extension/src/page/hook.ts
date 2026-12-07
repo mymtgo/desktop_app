@@ -51,13 +51,23 @@ function restPath(raw: string, origin: string, base: string): string | null {
   return REST_ALLOWLIST.some((pattern) => pattern.test(url.pathname)) ? url.pathname : null
 }
 
+// Endstep moves its lobby and game sockets to a cell host, `c<1 to 3 digits>.` plus the page
+// host (wss://c1.endstep.cc/ws, wss://c1.endstep.cc/play/<engine>/ws). Same rule as Endstep's client.
+const CELL_LABEL = /^c[0-9]{1,3}$/
+
+function isCellHost(host: string, pageHost: string): boolean {
+  const dot = host.indexOf('.')
+  if (dot <= 0) return false
+  return CELL_LABEL.test(host.slice(0, dot)) && host.slice(dot + 1) === pageHost
+}
+
 function socketSource(raw: string, origin: string): 'game_ws' | 'lobby_ws' | null {
   // raw is the socket's resolved url (always absolute ws or wss).
   const url = parseUrl(raw, origin)
   const page = parseUrl(origin, origin)
   if (!url || !page) return null
   if (url.protocol !== 'ws:' && url.protocol !== 'wss:') return null
-  if (url.host !== page.host) return null
+  if (url.host !== page.host && !isCellHost(url.host, page.host)) return null
   if (url.pathname === '/ws') return 'lobby_ws'
   if (url.pathname.startsWith('/play/')) return 'game_ws'
   return null

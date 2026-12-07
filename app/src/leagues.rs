@@ -24,12 +24,13 @@ use chrono::{NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use decks::display_format;
 use decks::stats::{Range, Record};
+use leagues::standing::StandingFinish;
 use leagues::{
     Classification, DeckVersionDate, FinishOdds, GameMark, InProgress, LeagueKind, Mark,
-    OddsSource, RunInput, RunState, RunSummary, TimeOfDay, TournamentInput, TournamentRun, WinLoss,
-    complete_wins, in_progress_index, latest_finished_index, league_in_progress, league_kpis,
-    on_leagues_page, passes_state_filter, result_distribution, summarize_run, tournament_run,
-    trophy_count, version_label,
+    OddsSource, RoundStage, RunInput, RunState, RunSummary, TimeOfDay, TournamentInput,
+    TournamentRun, WinLoss, complete_wins, in_progress_index, latest_finished_index,
+    league_in_progress, league_kpis, on_leagues_page, passes_state_filter, result_distribution,
+    round_stage, summarize_run, tournament_run, trophy_count, version_label,
 };
 use mtgo_match::{GameResult, MatchState, Outcome};
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ use store::leagues::{
     available_matches, league_decks, league_status, match_leagues, move_targets, notes_by_match,
     stored_runs, stored_tournaments, version_dates,
 };
+use store::tournament_sync::StandingRow;
 use store::{Connection, StoreError};
 use tauri::{AppHandle, Manager, State};
 
@@ -438,7 +440,34 @@ pub struct TournamentMatchView {
     pub duration_seconds: Option<i64>,
     #[specta(type = Option<specta_typescript::Number>)]
     pub round: Option<i64>,
+    /// Swiss or which playoff round; `None` when the event's shape is not
+    /// stored (tournaments before 1.4.0, pulled matches): the page shows the
+    /// round number.
+    pub stage: Option<RoundStageView>,
     pub notes: Option<String>,
+}
+
+/// What a round of a tournament was (`leagues::RoundStage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RoundStageView {
+    Swiss,
+    /// `players` left: 8 is the quarterfinals, 4 the semifinals, 2 the final.
+    Playoff {
+        players: u32,
+    },
+}
+
+/// How the event ended for the account (`leagues::standing::StandingFinish`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum TournamentFinishView {
+    Trophied,
+    TopCut,
+    MissedCut,
+    Complete,
+    Dropped,
+    Eliminated,
 }
 
 /// One tournament card on a deck's Tournaments tab (0.x
@@ -470,6 +499,15 @@ pub struct TournamentView {
     pub in_progress_count: u32,
     pub wins: u32,
     pub losses: u32,
+    /// From the stored standing (event overlay), when the event is over for
+    /// the account; `None` without one.
+    pub finish: Option<TournamentFinishView>,
+    /// Final place, when known.
+    pub place: Option<u32>,
+    /// Players in the event.
+    pub players: Option<u32>,
+    /// Players in the top cut; `None`: no cut or unknown.
+    pub cut_size: Option<u32>,
 }
 
 /// One "League Finishes" row.
@@ -1300,11 +1338,11 @@ pub fn deck_tournament_runs(
                     && in_range(row.started_at, &range)
             });
             if wanted {
-                groups.push(group);
+                groups.push((*account, group));
             }
         }
     }
-    groups.sort_by(|a, b| {
+    groups.sort_by(|(_, a), (_, b)| {
         b.started_at
             .cmp(&a.started_at)
             .then(b.event_id.cmp(&a.event_id))
@@ -1322,7 +1360,9 @@ pub fn deck_tournament_runs(
     let notes = notes_by_match(conn).map_err(storage)?;
 
     let mut views = Vec::new();
-    for group in &groups {
+    for (account, group) in &groups {
+        let standing =
+            store::tournament_sync::standing(conn, *account, group.event_id).map_err(storage)?;
         let mut matches = Vec::new();
         for row in &group.matches {
             matches.push(row.tournament_match());
@@ -1334,7 +1374,12 @@ pub fn deck_tournament_runs(
             matches,
         };
         let run = tournament_run(&input, &versions, tz);
-        views.push(tournament_view(run, &group.matches, &notes));
+        views.push(tournament_view(
+            run,
+            &group.matches,
+            standing.as_ref(),
+            &notes,
+        ));
     }
     Ok(views)
 }
@@ -1342,8 +1387,11 @@ pub fn deck_tournament_runs(
 fn tournament_view(
     run: TournamentRun,
     rows: &[LeagueMatchRow],
+    standing: Option<&StandingRow>,
     notes: &HashMap<String, String>,
 ) -> TournamentView {
+    let swiss_rounds = standing.and_then(|standing| small_count(standing.swiss_rounds));
+    let cut_size = standing.and_then(|standing| small_count(standing.cut_size));
     let mut matches = Vec::new();
     for row in &run.matches {
         let stored = rows.iter().find(|stored| stored.token == row.token);
@@ -1357,6 +1405,9 @@ fn tournament_view(
             started_at_ms: row.started_at,
             duration_seconds: row.duration_seconds,
             round: row.round,
+            stage: small_count(row.round)
+                .and_then(|round| round_stage(round, swiss_rounds, cut_size))
+                .map(round_stage_view),
             notes: notes.get(&row.token).cloned(),
         });
     }
@@ -1381,6 +1432,35 @@ fn tournament_view(
         in_progress_count: run.in_progress_count,
         wins: run.wins,
         losses: run.losses,
+        finish: standing
+            .and_then(|standing| standing.finish)
+            .map(finish_view),
+        place: standing.and_then(|standing| small_count(standing.place)),
+        players: standing.and_then(|standing| small_count(standing.players)),
+        cut_size,
+    }
+}
+
+/// A stored count as `u32`; `None` when absent or out of range.
+fn small_count(value: Option<i64>) -> Option<u32> {
+    value.and_then(|value| u32::try_from(value).ok())
+}
+
+fn round_stage_view(stage: RoundStage) -> RoundStageView {
+    match stage {
+        RoundStage::Swiss => RoundStageView::Swiss,
+        RoundStage::Playoff { players } => RoundStageView::Playoff { players },
+    }
+}
+
+fn finish_view(finish: StandingFinish) -> TournamentFinishView {
+    match finish {
+        StandingFinish::Trophied => TournamentFinishView::Trophied,
+        StandingFinish::TopCut => TournamentFinishView::TopCut,
+        StandingFinish::MissedCut => TournamentFinishView::MissedCut,
+        StandingFinish::Complete => TournamentFinishView::Complete,
+        StandingFinish::Dropped => TournamentFinishView::Dropped,
+        StandingFinish::Eliminated => TournamentFinishView::Eliminated,
     }
 }
 
@@ -3652,6 +3732,90 @@ mod tests {
         let week = deck_tournament_runs(&conn, 1, None, "week", now, UTC).expect("tab");
         assert_eq!(week.len(), 1);
         assert_eq!(week[0].event_id, 500);
+    }
+
+    #[test]
+    fn a_tournament_with_a_stored_standing_names_its_playoff_rounds_and_finish() {
+        let (_dir, conn) = db("leagues-tournament-stages");
+        let seeded = seed(&conn);
+        let local = seeded.local;
+        for (number, outcome) in [(1, "win"), (6, "win"), (7, "loss")] {
+            insert(
+                &conn,
+                &Played {
+                    tournament: Some((900, number)),
+                    state: "complete",
+                    version: Some(11),
+                    ..played(
+                        local,
+                        &format!("Q-t900-r{number}"),
+                        None,
+                        T0 + 5 * DAY + number * HOUR,
+                        outcome,
+                    )
+                },
+            );
+        }
+        let standing = store::tournament_sync::StandingRow {
+            account_id: local,
+            mtgo_event_id: 900,
+            token: "q-event-900".to_string(),
+            name: Some("Modern Challenge 32".to_string()),
+            format: Some("CMODERN".to_string()),
+            cut_size: Some(8),
+            swiss_rounds: Some(6),
+            round_minutes: Some(50),
+            starts_at: Some(T0 + 5 * DAY),
+            status: leagues::standing::StandingStatus::Finished,
+            round: Some(7),
+            stage: leagues::standing::StandingStage::Top8,
+            in_playoffs: true,
+            round_started_at: None,
+            round_result_at: None,
+            rank: Some(5),
+            players: Some(40),
+            matches_left: Some(0),
+            byes: 0,
+            finish: Some(StandingFinish::TopCut),
+            place: Some(5),
+            finished_at: Some(T0 + 5 * DAY + 8 * HOUR),
+            last_transition_at: T0 + 5 * DAY + 8 * HOUR,
+            last_event_at: T0 + 5 * DAY + 8 * HOUR,
+        };
+        store::tournament_sync::write_standing(&conn, &standing).expect("standing");
+        // A tournament without a standing keeps plain round numbers.
+        insert(
+            &conn,
+            &Played {
+                tournament: Some((901, 7)),
+                state: "complete",
+                version: Some(11),
+                ..played(local, "Q-t901-r7", None, T0 + 4 * DAY, "win")
+            },
+        );
+
+        let all = deck_tournament_runs(&conn, 1, None, "alltime", T0 + 6 * DAY, UTC).expect("tab");
+
+        let challenge = all.iter().find(|run| run.event_id == 900).expect("900");
+        let stages: Vec<Option<RoundStageView>> =
+            challenge.matches.iter().map(|row| row.stage).collect();
+        assert_eq!(
+            stages,
+            vec![
+                Some(RoundStageView::Swiss),
+                Some(RoundStageView::Swiss),
+                Some(RoundStageView::Playoff { players: 8 }),
+            ]
+        );
+        assert_eq!(challenge.finish, Some(TournamentFinishView::TopCut));
+        assert_eq!(
+            (challenge.place, challenge.players, challenge.cut_size),
+            (Some(5), Some(40), Some(8))
+        );
+
+        let plain = all.iter().find(|run| run.event_id == 901).expect("901");
+        assert_eq!(plain.matches[0].stage, None);
+        assert_eq!(plain.finish, None);
     }
 
     #[test]

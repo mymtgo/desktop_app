@@ -6175,6 +6175,11 @@ export type RivalCard = {
 	look: ArchetypeLook,
 };
 
+/**  What a round of a tournament was (`leagues::RoundStage`). */
+export type RoundStageView = { kind: "swiss" } | 
+/**  `players` left: 8 is the quarterfinals, 4 the semifinals, 2 the final. */
+{ kind: "playoff"; players: number };
+
 /**  A match's deck, for the archetype Matches tab's Deck column. */
 export type RowDeckView = {
 	token: string,
@@ -6795,6 +6800,9 @@ export type TournamentBlock = {
 	place: number | null,
 };
 
+/**  How the event ended for the account (`leagues::standing::StandingFinish`). */
+export type TournamentFinishView = "trophied" | "top_cut" | "missed_cut" | "complete" | "dropped" | "eliminated";
+
 /**  One row of a tournament's rounds table. */
 export type TournamentMatchView = {
 	token: string,
@@ -6809,6 +6817,12 @@ export type TournamentMatchView = {
 	startedAtMs: number,
 	durationSeconds: number | null,
 	round: number | null,
+	/**
+	 *  Swiss or which playoff round; `None` when the event's shape is not
+	 *  stored (tournaments before 1.4.0, pulled matches): the page shows the
+	 *  round number.
+	 */
+	stage: RoundStageView | null,
 	notes: string | null,
 };
 
@@ -6846,6 +6860,17 @@ export type TournamentView = {
 	inProgressCount: number,
 	wins: number,
 	losses: number,
+	/**
+	 *  From the stored standing (event overlay), when the event is over for
+	 *  the account; `None` without one.
+	 */
+	finish: TournamentFinishView | null,
+	/**  Final place, when known. */
+	place: number | null,
+	/**  Players in the event. */
+	players: number | null,
+	/**  Players in the top cut; `None`: no cut or unknown. */
+	cutSize: number | null,
 };
 
 /**

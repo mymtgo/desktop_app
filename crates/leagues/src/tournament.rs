@@ -83,6 +83,46 @@ pub struct TournamentRun {
     pub losses: u32,
 }
 
+/// What one round of a tournament was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoundStage {
+    Swiss,
+    /// A playoff round with `players` left in it: 8 is the quarterfinals,
+    /// 4 the semifinals, 2 the final.
+    Playoff {
+        players: u32,
+    },
+}
+
+/// The stage of round `round` from the event's Swiss round count and cut
+/// size (the stored standing's `swiss_rounds` and `cut_size`). Each playoff
+/// round halves the players, starting from the cut. `None` when it cannot be
+/// told: the Swiss count is unknown, a round past the Swiss has no cut to
+/// count from, the cut is not a power of two, or the round is past the final.
+pub fn round_stage(
+    round: u32,
+    swiss_rounds: Option<u32>,
+    cut_size: Option<u32>,
+) -> Option<RoundStage> {
+    let swiss_rounds = swiss_rounds?;
+    if round == 0 {
+        return None;
+    }
+    if round <= swiss_rounds {
+        return Some(RoundStage::Swiss);
+    }
+    let cut = cut_size?;
+    if !cut.is_power_of_two() {
+        return None;
+    }
+    let playoff_index = round - swiss_rounds - 1;
+    let players = cut.checked_shr(playoff_index)?;
+    if players < 2 {
+        return None;
+    }
+    Some(RoundStage::Playoff { players })
+}
+
 /// The synthesized tournament name (0.x `AssignTournament::synthesizeName`):
 /// `Tournament {eventId} ({d-m-Y})` with the local day of `started_at`.
 pub fn tournament_name(event_id: i64, started_at: i64, tz: Tz) -> String {

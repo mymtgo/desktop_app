@@ -161,6 +161,34 @@ describe('installHooks', () => {
     expect(frames(events)[0].frame.url).toBe('/ws')
   })
 
+  it('sockets_on_an_endstep_cell_host_are_recorded', () => {
+    const { target, events } = setup()
+    const lobby = new target.WebSocket('wss://c1.endstep.cc/ws?gw=c1&ticket=SECRET')
+    lobby.fire('message', '{"type":"HELLO"}')
+    const game = new target.WebSocket('wss://c12.endstep.cc/play/forge-b-m-0/ws')
+    game.fire('message', '{"type":"GAME_STATE"}')
+    expect(JSON.stringify(events)).not.toContain('SECRET')
+    expect(frames(events).map((e) => [e.frame.src, e.frame.url])).toEqual([
+      ['lobby_ws', '/ws'],
+      ['game_ws', '/play/forge-b-m-0/ws'],
+    ])
+  })
+
+  it('hosts_that_only_look_like_a_cell_are_not_recorded', () => {
+    const { target, events } = setup()
+    const hosts = [
+      'wss://c1.example.com/ws',
+      'wss://c1234.endstep.cc/ws',
+      'wss://cx.endstep.cc/ws',
+      'wss://c1.c2.endstep.cc/ws',
+      'wss://c1.endstep.cc.example.com/ws',
+      'wss://c1endstep.cc/ws',
+      'wss://api.endstep.cc/play/abc',
+    ]
+    for (const url of hosts) new target.WebSocket(url).fire('message', 'x')
+    expect(events).toEqual([{ kind: 'page_start' }])
+  })
+
   it('other_sockets_are_not_recorded', () => {
     const { target, events } = setup()
     const other = new target.WebSocket('wss://example.com/ws')

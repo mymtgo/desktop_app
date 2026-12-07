@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { TournamentMatchView, TournamentView } from '@/bindings'
-import { isLive, liveText, roundLabel, roundRows, roundsText, sideTotal } from './tournaments'
+import { finishText, isLive, liveText, roundLabel, roundRows, roundsText, sideTotal } from './tournaments'
 
 function match(overrides: Partial<TournamentMatchView> = {}): TournamentMatchView {
   return {
@@ -17,6 +17,7 @@ function match(overrides: Partial<TournamentMatchView> = {}): TournamentMatchVie
     startedAtMs: Date.UTC(2026, 9, 6, 12, 0),
     durationSeconds: 1500,
     round: 1,
+    stage: null,
     notes: null,
     ...overrides,
   }
@@ -40,6 +41,10 @@ function tournament(matches: TournamentMatchView[]): TournamentView {
     inProgressCount: 0,
     wins: 1,
     losses: 0,
+    finish: null,
+    place: null,
+    players: null,
+    cutSize: null,
   }
 }
 
@@ -51,6 +56,17 @@ describe('roundLabel', () => {
 
   it('is a dash when the round is unknown', () => {
     expect(roundLabel(null)).toBe('-')
+  })
+
+  it('keeps the number for a Swiss round', () => {
+    expect(roundLabel(3, { kind: 'swiss' })).toBe('R3')
+  })
+
+  it('names playoff rounds by the players left', () => {
+    expect(roundLabel(7, { kind: 'playoff', players: 16 })).toBe('Top 16')
+    expect(roundLabel(7, { kind: 'playoff', players: 8 })).toBe('QF')
+    expect(roundLabel(8, { kind: 'playoff', players: 4 })).toBe('SF')
+    expect(roundLabel(9, { kind: 'playoff', players: 2 })).toBe('Final')
   })
 })
 
@@ -82,6 +98,7 @@ describe('roundRows', () => {
       {
         token: 'm1',
         round: 'R1',
+        cutBefore: null,
         live: false,
         won: true,
         opponent: 'Qopponent',
@@ -96,6 +113,7 @@ describe('roundRows', () => {
       {
         token: 'm2',
         round: 'R2',
+        cutBefore: null,
         live: true,
         won: null,
         opponent: null,
@@ -114,6 +132,27 @@ describe('roundRows', () => {
     const games = [1, 2, 3, 4].map(() => ({ result: 'W' as const, onPlay: true }))
     expect(roundRows(tournament([match({ games })]))[0]!.games).toHaveLength(3)
     expect(roundRows(tournament([match({ games: [] })]))[0]!.games).toEqual([null, null, null])
+  })
+
+  it('marks the cut before the first playoff round', () => {
+    const rows = roundRows({
+      ...tournament([
+        match({ round: 6, stage: { kind: 'swiss' } }),
+        match({ token: 'm2', round: 7, stage: { kind: 'playoff', players: 8 } }),
+        match({ token: 'm3', round: 8, stage: { kind: 'playoff', players: 4 } }),
+      ]),
+      cutSize: 8,
+    })
+    expect(rows.map((row) => [row.round, row.cutBefore])).toEqual([
+      ['R6', null],
+      ['QF', 'Top 8'],
+      ['SF', null],
+    ])
+  })
+
+  it('names the cut from the first playoff round when the cut size is unknown', () => {
+    const rows = roundRows(tournament([match({ round: 10, stage: { kind: 'playoff', players: 16 } })]))
+    expect(rows[0]!.cutBefore).toBe('Top 16')
   })
 
   it('shows a dash without a duration', () => {
@@ -139,3 +178,32 @@ describe('sideTotal', () => {
   })
 })
 
+
+describe('finishText', () => {
+  const finished = (overrides: Partial<TournamentView>) => ({ ...tournament([match()]), ...overrides })
+
+  it('is empty while the event goes on or without a standing', () => {
+    expect(finishText(tournament([match()]))).toBeNull()
+  })
+
+  it('crowns the winner', () => {
+    expect(finishText(finished({ finish: 'trophied', place: 1, cutSize: 8 }))).toBe('Winner')
+  })
+
+  it('gives a top cut finish its cut and place', () => {
+    expect(finishText(finished({ finish: 'top_cut', place: 5, cutSize: 8 }))).toBe('Top 8 · 5th')
+    expect(finishText(finished({ finish: 'top_cut', place: null, cutSize: 8 }))).toBe('Top 8')
+    expect(finishText(finished({ finish: 'top_cut', place: 2, cutSize: null }))).toBe('2nd')
+  })
+
+  it('gives a Swiss finish its place among the players', () => {
+    expect(finishText(finished({ finish: 'missed_cut', place: 37, players: 302 }))).toBe('37th of 302')
+    expect(finishText(finished({ finish: 'complete', place: 4, players: null }))).toBe('4th')
+    expect(finishText(finished({ finish: 'missed_cut', place: null }))).toBeNull()
+  })
+
+  it('says when the account dropped', () => {
+    expect(finishText(finished({ finish: 'dropped' }))).toBe('Dropped')
+    expect(finishText(finished({ finish: 'eliminated' }))).toBeNull()
+  })
+})

@@ -8,12 +8,12 @@ use chrono::NaiveDateTime;
 use chrono_tz::Tz;
 use decks::stats::Record;
 use leagues::{
-    Classification, DeckVersionDate, GameResult, Mark, OddsSource, RunInput, RunMatch, RunState,
-    TimeOfDay, TopMatchup, TournamentInput, TournamentMatch, WinLoss, break_even_wins,
+    Classification, DeckVersionDate, GameResult, Mark, OddsSource, RoundStage, RunInput, RunMatch,
+    RunState, TimeOfDay, TopMatchup, TournamentInput, TournamentMatch, WinLoss, break_even_wins,
     complete_wins, entry_cost, ev_table, finish_odds, in_progress_index, latest_finished_index,
     league_in_progress, league_kpis, net_tix, net_tix_for_run, on_leagues_page,
-    passes_state_filter, result_distribution, shown_record, summarize_run, tournament_name,
-    tournament_run, trophy_count, version_label, win_probability,
+    passes_state_filter, result_distribution, round_stage, shown_record, summarize_run,
+    tournament_name, tournament_run, trophy_count, version_label, win_probability,
 };
 use mtgo_match::{MatchState, Outcome};
 
@@ -1391,4 +1391,56 @@ fn the_shown_record_never_drops_below_the_tracked_one() {
     // A wrong merge put more tracked matches in the run than the course
     // counted: they show until the player takes them out.
     assert_eq!(shown_record(Some((1, 0)), (3, 2)), (3, 2));
+}
+
+#[test]
+fn rounds_up_to_the_swiss_count_are_swiss() {
+    assert_eq!(round_stage(1, Some(6), Some(8)), Some(RoundStage::Swiss));
+    assert_eq!(round_stage(6, Some(6), Some(8)), Some(RoundStage::Swiss));
+    assert_eq!(round_stage(5, Some(6), None), Some(RoundStage::Swiss));
+}
+
+#[test]
+fn a_top_8_cut_halves_the_players_each_playoff_round() {
+    let stages: Vec<Option<RoundStage>> = (7..=10)
+        .map(|round| round_stage(round, Some(6), Some(8)))
+        .collect();
+
+    assert_eq!(
+        stages,
+        [
+            Some(RoundStage::Playoff { players: 8 }),
+            Some(RoundStage::Playoff { players: 4 }),
+            Some(RoundStage::Playoff { players: 2 }),
+            None,
+        ]
+    );
+}
+
+#[test]
+fn a_top_16_cut_starts_with_sixteen_players() {
+    assert_eq!(
+        round_stage(10, Some(9), Some(16)),
+        Some(RoundStage::Playoff { players: 16 })
+    );
+    assert_eq!(
+        round_stage(11, Some(9), Some(16)),
+        Some(RoundStage::Playoff { players: 8 })
+    );
+}
+
+#[test]
+fn a_round_stage_is_unknown_without_the_event_shape() {
+    assert_eq!(round_stage(3, None, Some(8)), None, "no Swiss count");
+    assert_eq!(
+        round_stage(7, Some(6), None),
+        None,
+        "past the Swiss, no cut"
+    );
+    assert_eq!(
+        round_stage(7, Some(6), Some(12)),
+        None,
+        "a cut that cannot halve"
+    );
+    assert_eq!(round_stage(0, Some(6), Some(8)), None, "rounds start at 1");
 }

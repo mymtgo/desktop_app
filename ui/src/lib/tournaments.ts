@@ -1,4 +1,5 @@
-import type { TournamentMatchView, TournamentView, WinLossView } from '@/bindings'
+import type { RoundStageView, TournamentMatchView, TournamentView, WinLossView } from '@/bindings'
+import { ordinal, placeText } from '@/lib/eventText'
 import { durationText, gameCell, NO_VALUE } from '@/lib/leagues'
 
 /**
@@ -14,8 +15,10 @@ export type GameCell = ReturnType<typeof gameCell>
 /** One rounds table row. */
 export type RoundRow = {
   token: string
-  /** `R3`; a dash when the round is unknown. */
+  /** `R3`, or the playoff round (`QF`); a dash when the round is unknown. */
   round: string
+  /** `Top 8` on the first playoff round, for the cut divider above it. */
+  cutBefore: string | null
   /** In progress: the Result cell shows a pulsing Live dot. */
   live: boolean
   /** null while live. */
@@ -28,8 +31,20 @@ export type RoundRow = {
   time: string
 }
 
-/** `R3`, as 0.x labelled rounds. */
-export function roundLabel(round: number | null): string {
+/** The playoff round with `players` left: `Top 16`, `QF`, `SF`, `Final`. */
+function playoffLabel(players: number): string {
+  if (players === 2) return 'Final'
+  if (players === 4) return 'SF'
+  if (players === 8) return 'QF'
+  return `Top ${players}`
+}
+
+/**
+ * `R3` for a Swiss round, as 0.x labelled rounds; a playoff round by its
+ * stage. Without a stage (no stored standing) the number stays.
+ */
+export function roundLabel(round: number | null, stage: RoundStageView | null = null): string {
+  if (stage?.kind === 'playoff') return playoffLabel(stage.players)
   return round === null ? NO_VALUE : `R${round}`
 }
 
@@ -40,11 +55,13 @@ export function isLive(match: TournamentMatchView): boolean {
 
 /** The rounds table, one row per deck match in start order. */
 export function roundRows(tournament: TournamentView): RoundRow[] {
-  return tournament.matches.map((match) => {
+  const firstPlayoff = tournament.matches.findIndex((match) => match.stage?.kind === 'playoff')
+  return tournament.matches.map((match, index) => {
     const live = isLive(match)
     return {
       token: match.token,
-      round: roundLabel(match.round),
+      round: roundLabel(match.round, match.stage),
+      cutBefore: index === firstPlayoff ? cutLabel(tournament, match.stage) : null,
       live,
       won: live ? null : match.result === 'W',
       opponent: match.opponentName,
@@ -53,6 +70,37 @@ export function roundRows(tournament: TournamentView): RoundRow[] {
       time: durationText(match.durationSeconds),
     }
   })
+}
+
+/** `Top 8`: the event's cut, else the players of its first playoff round. */
+function cutLabel(tournament: TournamentView, stage: RoundStageView | null): string | null {
+  if (tournament.cutSize !== null) return `Top ${tournament.cutSize}`
+  return stage?.kind === 'playoff' ? `Top ${stage.players}` : null
+}
+
+/**
+ * How the event ended, for the card header: `Winner`, `Top 8 · 5th`,
+ * `37th of 302`, `Dropped`. Null while the event goes on, without a stored
+ * standing, or when there is nothing worth saying.
+ */
+export function finishText(tournament: TournamentView): string | null {
+  const { finish, place, players, cutSize } = tournament
+  switch (finish) {
+    case 'trophied':
+      return 'Winner'
+    case 'top_cut': {
+      const cut = cutSize === null ? null : `Top ${cutSize}`
+      if (cut !== null && place !== null) return `${cut} · ${ordinal(place)}`
+      return cut ?? (place === null ? 'Top cut' : ordinal(place))
+    }
+    case 'missed_cut':
+    case 'complete':
+      return place === null ? null : placeText(place, players)
+    case 'dropped':
+      return 'Dropped'
+    default:
+      return null
+  }
 }
 
 /** "1 round", "3 rounds". */
