@@ -65,7 +65,7 @@ const chips = computed(() => contextChips(props.boardLabel ?? null, props.playDr
           <span :style="{ fontSize: '20px', fontWeight: '700', lineHeight: '1.2' }">{{ stat.name }}</span>
           <ManaColors v-if="cardColors.length" :colors="cardColors" size="sm" />
           <span
-            v-if="stat.isSideboard"
+            v-if="stat.sideboardQty > 0"
             :style="{
               fontSize: '9px',
               fontWeight: '600',

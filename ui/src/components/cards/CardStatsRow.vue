@@ -88,7 +88,7 @@ const sbIn = computed(() => pct(props.stat.sidedInGames, props.stat.postboardGam
     </TableCell>
     <TableCell v-if="visibleColumns.type" class="text-muted-foreground">{{ stat.type ?? '-' }}</TableCell>
     <TableCell v-if="visibleColumns.sb" class="text-center">
-      <Check v-if="stat.isSideboard" class="mx-auto size-3.5 text-muted-foreground" />
+      <Check v-if="stat.sideboardQty > 0" class="mx-auto size-3.5 text-muted-foreground" />
     </TableCell>
     <TableCell v-if="visibleColumns.keptPct" class="text-right tabular-nums">
       <template v-if="kept !== null">

@@ -1,7 +1,7 @@
 /**
  * The Card Stats type filter (0.x `CardStatsView.vue`): the eight types and a
- * Sideboard toggle, stored in `localStorage`. A sideboard card follows only
- * the Sideboard toggle.
+ * Sideboard toggle, stored in `localStorage`. A card's main deck copies
+ * follow its type, its sideboard copies the Sideboard toggle.
  */
 import { readStoredJson, writeStoredJson, type KeyValueStorage } from '@/lib/browserStorage'
 
@@ -35,7 +35,7 @@ export function typeCategory(raw: string | null): TypeKey | null {
   return PRECEDENCE.find((type) => raw.includes(type)) ?? null
 }
 
-type Filterable = { type: string | null; isSideboard: boolean }
+type Filterable = { type: string | null; mainQty: number; sideboardQty: number }
 
 /** What is stored, when it holds every key; else everything on. */
 export function loadTypeFilters(storage: KeyValueStorage): TypeFilters {
@@ -55,7 +55,7 @@ export function saveTypeFilters(storage: KeyValueStorage, filters: TypeFilters):
 export function presentFilterKeys(stats: readonly Filterable[]): Set<FilterKey> {
   const present = new Set<FilterKey>()
   for (const stat of stats) {
-    if (stat.isSideboard) present.add('Sideboard')
+    if (stat.sideboardQty > 0) present.add('Sideboard')
     const category = typeCategory(stat.type)
     if (category) present.add(category)
   }
@@ -74,9 +74,14 @@ export function reenableVanished(filters: TypeFilters, present: ReadonlySet<Filt
   return next
 }
 
-/** Whether a card shows: sideboard cards follow Sideboard only, a card with no recognised type always shows. */
+/**
+ * Whether a card shows: with main deck copies (or none in the sideboard) when
+ * its type is on, with sideboard copies when Sideboard is on. A card with no
+ * recognised type and main deck copies always shows.
+ */
 export function passesTypeFilter(stat: Filterable, filters: TypeFilters): boolean {
-  if (stat.isSideboard) return filters.Sideboard
+  if (stat.sideboardQty > 0 && filters.Sideboard) return true
+  if (stat.sideboardQty > 0 && stat.mainQty === 0) return false
   const category = typeCategory(stat.type)
   return category === null || filters[category]
 }

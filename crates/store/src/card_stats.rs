@@ -7,7 +7,7 @@
 //! games' `game_cards` rows are grouped by oracle id, or by catalog id for a
 //! card without card data (shown as "Card {id}", spec ruling 5).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use archetypes::guides::{Postboard, SidedStat};
 
@@ -563,11 +563,11 @@ pub fn card_stats(
     filter: &CardStatsFilter,
 ) -> Result<Vec<CardStat>, StoreError> {
     let version = existing_version(conn, filter.version_id)?;
-    let sideboard = match filter.side {
-        Side::Opponent => BTreeSet::new(),
-        Side::Local => match sideboard_version(conn, deck_id, version)? {
-            Some(id) => sideboard_keys(conn, id)?,
-            None => BTreeSet::new(),
+    let quantities = match filter.side {
+        Side::Opponent => BTreeMap::new(),
+        Side::Local => match list_version(conn, deck_id, version)? {
+            Some(id) => list_quantities(conn, id)?,
+            None => BTreeMap::new(),
         },
     };
     stats_of(
@@ -576,14 +576,15 @@ pub fn card_stats(
         &Value::Integer(deck_id),
         version,
         filter,
-        &sideboard,
+        &quantities,
     )
 }
 
 /// The card stats of every game of these deck versions under `filter` (its
 /// version is ignored): the deck index's archetype Card stats tab (0.x
-/// `GetCardGameStats::forVersionIds`). A card is a sideboard card when any
-/// of the versions has it in the sideboard (0.x `GetSideboardOracles`).
+/// `GetCardGameStats::forVersionIds`). Each side's count is the most
+/// copies any of the versions runs there, so a card one deck runs in the
+/// main deck and another in the sideboard has both.
 pub fn card_stats_of_versions(
     conn: &Connection,
     version_ids: &[i64],
@@ -592,10 +593,14 @@ pub fn card_stats_of_versions(
     if version_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut sideboard = BTreeSet::new();
+    let mut quantities: BTreeMap<String, ListQuantity> = BTreeMap::new();
     if filter.side == Side::Local {
         for id in version_ids {
-            sideboard.extend(sideboard_keys(conn, *id)?);
+            for (key, quantity) in list_quantities(conn, *id)? {
+                let most = quantities.entry(key).or_default();
+                most.main = most.main.max(quantity.main);
+                most.sideboard = most.sideboard.max(quantity.sideboard);
+            }
         }
     }
     stats_of(
@@ -604,20 +609,20 @@ pub fn card_stats_of_versions(
         &Value::Text(crate::matchups::ids_json(version_ids)),
         None,
         filter,
-        &sideboard,
+        &quantities,
     )
 }
 
 /// The card stats of `target`'s games: `subject` is its `?1` (a deck id or
-/// a JSON array of versions), `version` its `?2`, `sideboard` the keys of
-/// the cards shown as sideboard cards.
+/// a JSON array of versions), `version` its `?2`, `quantities` each card's
+/// copies in the list's main deck and sideboard.
 fn stats_of(
     conn: &Connection,
     target: Target,
     subject: &Value,
     version: Option<i64>,
     filter: &CardStatsFilter,
-    sideboard: &BTreeSet<String>,
+    quantities: &BTreeMap<String, ListQuantity>,
 ) -> Result<Vec<CardStat>, StoreError> {
     let params = bound(subject, version, filter, filter.side);
 
@@ -729,7 +734,10 @@ fn stats_of(
         if let Some(games) = opponent_games {
             stat.total_games = games;
         }
-        stat.is_sideboard = sideboard.contains(&stat.key);
+        if let Some(quantity) = quantities.get(&stat.key) {
+            stat.main_qty = quantity.main;
+            stat.sideboard_qty = quantity.sideboard;
+        }
     }
     // 0.x `ORDER BY type, name`: no type first, then byte order.
     stats.sort_by(|a, b| (&a.card_type, &a.name, &a.key).cmp(&(&b.card_type, &b.name, &b.key)));
@@ -817,9 +825,9 @@ fn describe(conn: &Connection, stat: &mut CardStat) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// The version whose sideboard marks cards: the chosen one, else the deck's
-/// latest (0.x `$deckVersion ?? $deck->latestVersion`).
-fn sideboard_version(
+/// The version whose list gives each card's quantities: the chosen one,
+/// else the deck's latest (0.x `$deckVersion ?? $deck->latestVersion`).
+fn list_version(
     conn: &Connection,
     deck_id: i64,
     chosen: Option<i64>,
@@ -831,29 +839,44 @@ fn sideboard_version(
     Ok(versions.last().map(|version| version.id))
 }
 
-/// The keys (`cards::stats::stat_key`) of the sideboard cards of version
-/// `version_id`.
-pub fn sideboard_keys(conn: &Connection, version_id: i64) -> Result<BTreeSet<String>, StoreError> {
+/// A card's copies in one list (or, across versions, the most of any).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListQuantity {
+    pub main: u32,
+    pub sideboard: u32,
+}
+
+/// Each card's copies in the main deck and sideboard of version
+/// `version_id`, keyed by `cards::stats::stat_key`; printings of one card
+/// add up.
+pub fn list_quantities(
+    conn: &Connection,
+    version_id: i64,
+) -> Result<BTreeMap<String, ListQuantity>, StoreError> {
     let signature: Option<String> = conn
         .prepare_cached("SELECT signature FROM deck_versions WHERE id = ?1")?
         .query_row([version_id], |row| row.get(0))
         .optional()?;
-    let mut keys = BTreeSet::new();
+    let mut quantities: BTreeMap<String, ListQuantity> = BTreeMap::new();
     let Some(signature) = signature else {
-        return Ok(keys);
+        return Ok(quantities);
     };
     let mut stmt = conn.prepare_cached("SELECT oracle_id FROM cards WHERE catalog_id = ?1")?;
     for card in decks::decode_signature(&signature) {
-        if !card.sideboard {
-            continue;
-        }
         let oracle: Option<String> = stmt
             .query_row([card.catalog_id], |row| row.get(0))
             .optional()?
             .flatten();
-        keys.insert(stat_key(oracle.as_deref(), card.catalog_id));
+        let quantity = quantities
+            .entry(stat_key(oracle.as_deref(), card.catalog_id))
+            .or_default();
+        if card.sideboard {
+            quantity.sideboard = quantity.sideboard.saturating_add(card.quantity);
+        } else {
+            quantity.main = quantity.main.saturating_add(card.quantity);
+        }
     }
-    Ok(keys)
+    Ok(quantities)
 }
 
 /// The games of the target's listed complete matches (`?1`, `?2`: `Target`)
@@ -1437,10 +1460,86 @@ mod tests {
 
         let row = only(&conn, deck_id, &CardStatsFilter::all());
         assert_eq!(row.oracle_id.as_deref(), Some("mainboard-oracle"));
-        assert!(!row.is_sideboard);
+        assert_eq!((row.main_qty, row.sideboard_qty), (4, 0));
         // v1 keys the unresolved sideboard card by its catalog id.
-        let keys = sideboard_keys(&conn, v).expect("keys");
-        assert_eq!(keys, BTreeSet::from(["#5678".to_string()]));
+        let quantities = list_quantities(&conn, v).expect("quantities");
+        assert_eq!(
+            quantities["#5678"],
+            ListQuantity {
+                main: 0,
+                sideboard: 1
+            }
+        );
+    }
+
+    /// A card with copies in the main deck and the sideboard carries both
+    /// counts, and printings of one card add up.
+    #[test]
+    fn a_card_in_the_main_deck_and_the_sideboard_carries_both_counts() {
+        let (_dir, conn) = db("card-stats-split-quantities");
+        let deck_id = deck(&conn);
+        let list = [
+            DeckCard {
+                catalog_id: 131,
+                quantity: 2,
+                sideboard: false,
+            },
+            DeckCard {
+                catalog_id: 132,
+                quantity: 1,
+                sideboard: false,
+            },
+            DeckCard {
+                catalog_id: 131,
+                quantity: 1,
+                sideboard: true,
+            },
+        ];
+        let v = version_with(&conn, deck_id, &signature(&list));
+        card(&conn, 131, "q-oracle-split", "Qsplit", "Creature");
+        card(&conn, 132, "q-oracle-split", "Qsplit", "Creature");
+        let g = game(&conn, complete(&conn, v), "win", None);
+        local(&conn, g, 131, &[]);
+
+        let row = only(&conn, deck_id, &CardStatsFilter::all());
+        assert_eq!((row.main_qty, row.sideboard_qty), (3, 1));
+    }
+
+    /// Across several decks' versions, each side's count is the most any
+    /// version runs: a card in one deck's main and another's sideboard has
+    /// both.
+    #[test]
+    fn the_versions_target_takes_the_most_copies_per_side() {
+        let (_dir, conn) = db("card-stats-versions-quantities");
+        let main_list = [DeckCard {
+            catalog_id: 133,
+            quantity: 2,
+            sideboard: false,
+        }];
+        let side_list = [
+            DeckCard {
+                catalog_id: 133,
+                quantity: 1,
+                sideboard: false,
+            },
+            DeckCard {
+                catalog_id: 133,
+                quantity: 3,
+                sideboard: true,
+            },
+        ];
+        let first = version_with(&conn, deck(&conn), &signature(&main_list));
+        let second = version_with(&conn, deck(&conn), &signature(&side_list));
+        card(&conn, 133, "q-oracle-flex-many", "Qmany", "Creature");
+        for v in [first, second] {
+            let g = game(&conn, complete(&conn, v), "win", None);
+            local(&conn, g, 133, &[]);
+        }
+
+        let stats = card_stats_of_versions(&conn, &[first, second], &CardStatsFilter::all())
+            .expect("stats");
+        assert_eq!(stats.len(), 1, "one card: {stats:?}");
+        assert_eq!((stats[0].main_qty, stats[0].sideboard_qty), (2, 3));
     }
 
     #[test]
@@ -1791,7 +1890,11 @@ mod tests {
         };
         let row = only(&conn, deck_id, &theirs);
         assert_eq!(row.oracle_id.as_deref(), Some("oracle-opp"));
-        assert!(!row.is_sideboard, "never for the opponent's cards");
+        assert_eq!(
+            (row.main_qty, row.sideboard_qty),
+            (0, 0),
+            "never for the opponent's cards"
+        );
     }
 
     /// 0.x "aggregates card stats across multiple deck versions via
@@ -1889,8 +1992,8 @@ mod tests {
         assert_eq!(stub.oracle_id, None);
         assert_eq!(stub.catalog_id, 999);
         assert_eq!(stub.total_games, 2);
-        assert!(stub.is_sideboard);
-        assert!(!stats[0].is_sideboard);
+        assert_eq!((stub.main_qty, stub.sideboard_qty), (0, 1));
+        assert_eq!((stats[0].main_qty, stats[0].sideboard_qty), (0, 0));
     }
 
     #[test]
@@ -2110,17 +2213,21 @@ mod tests {
         let g = game(&conn, complete(&conn, first), "win", None);
         local(&conn, g, 119, &[]);
 
-        assert!(!only(&conn, deck_id, &CardStatsFilter::all()).is_sideboard);
+        let latest_row = only(&conn, deck_id, &CardStatsFilter::all());
+        assert_eq!((latest_row.main_qty, latest_row.sideboard_qty), (1, 0));
         let chosen = CardStatsFilter {
             version_id: Some(first),
             ..CardStatsFilter::all()
         };
-        assert!(only(&conn, deck_id, &chosen).is_sideboard);
+        let chosen_row = only(&conn, deck_id, &chosen);
+        assert_eq!((chosen_row.main_qty, chosen_row.sideboard_qty), (0, 1));
         assert_eq!(
-            sideboard_keys(&conn, first).expect("keys"),
-            BTreeSet::from(["q-oracle-flex".to_string()])
+            list_quantities(&conn, latest).expect("quantities")["q-oracle-flex"],
+            ListQuantity {
+                main: 1,
+                sideboard: 0
+            }
         );
-        assert!(sideboard_keys(&conn, latest).expect("keys").is_empty());
     }
 
     #[test]

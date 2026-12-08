@@ -69,7 +69,8 @@ function statOf(fields: Partial<CardStatView>): CardStatView {
     type: 'Instant',
     image: null,
     localImage: null,
-    isSideboard: false,
+    mainQty: 0,
+    sideboardQty: 0,
     ...fields,
   }
 }

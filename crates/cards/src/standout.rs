@@ -29,6 +29,11 @@ pub struct Standout {
     pub most_sided_out: Option<StandoutCard>,
 }
 
+/// Only in the sideboard: sideboard copies and no main deck copies.
+fn sideboard_only(card: &CardStat) -> bool {
+    card.sideboard_qty > 0 && card.main_qty == 0
+}
+
 /// The six picks from `stats` (the deck's local card stats, in the order the
 /// store returns them: type, then name).
 pub fn standout_cards(stats: &[CardStat]) -> Standout {
@@ -38,7 +43,8 @@ pub fn standout_cards(stats: &[CardStat]) -> Standout {
             .as_deref()
             .is_some_and(|t| t.contains("Land"))
     };
-    let non_land_maindeck = |card: &&CardStat| !card.is_sideboard && !is_land(card);
+    // A card with main deck copies counts, even with sideboard copies too.
+    let non_land_maindeck = |card: &&CardStat| !sideboard_only(card) && !is_land(card);
 
     let top_performer = best(
         stats
@@ -73,14 +79,14 @@ pub fn standout_cards(stats: &[CardStat]) -> Standout {
     let most_played_land = best(
         stats
             .iter()
-            .filter(|c| !c.is_sideboard && is_land(c) && c.played_games > 0),
+            .filter(|c| !sideboard_only(c) && is_land(c) && c.played_games > 0),
         |c| f64::from(c.played_games),
     )
     .map(|c| pick(c, of_games(c.played_games, c.total_games, "games")));
 
     let most_sided_in = best(
         stats.iter().filter(|c| {
-            c.is_sideboard && c.sided_in_games > 0 && c.postboard_games >= SIDEBOARD_MIN_GAMES
+            c.sideboard_qty > 0 && c.sided_in_games > 0 && c.postboard_games >= SIDEBOARD_MIN_GAMES
         }),
         |c| f64::from(c.sided_in_games),
     )
@@ -255,7 +261,7 @@ mod tests {
     #[test]
     fn sideboard_picks_need_three_postboard_games() {
         let mut side = card("Qsweeper", "Sorcery");
-        side.is_sideboard = true;
+        side.sideboard_qty = 1;
         side.sided_in_games = 2;
         side.postboard_games = 2;
         let mut cut = card("Qcut", "Creature");
@@ -279,7 +285,7 @@ mod tests {
     #[test]
     fn lands_and_sideboard_cards_are_left_out_of_the_maindeck_picks() {
         let mut side = cast_in("Qside", 30, 30);
-        side.is_sideboard = true;
+        side.sideboard_qty = 1;
         side.seen_games = 30;
         let mut land = card("Qland", "Land");
         land.total_games = 30;
@@ -290,6 +296,15 @@ mod tests {
         assert_eq!(picks.top_performer, None);
         assert_eq!(picks.most_cast, None);
         assert_eq!(picks.most_seen, None);
+    }
+
+    #[test]
+    fn a_card_with_main_deck_copies_stays_in_the_maindeck_picks() {
+        let mut split = cast_in("Qsplit", 30, 30);
+        split.main_qty = 3;
+        split.sideboard_qty = 1;
+        let picks = standout_cards(&[split]);
+        assert_eq!(picks.most_cast.expect("cast").name, "Qsplit");
     }
 
     #[test]

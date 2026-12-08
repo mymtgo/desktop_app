@@ -67,9 +67,11 @@ pub struct CardStat {
     pub image: Option<String>,
     /// Its file in v1's images folder, when downloaded.
     pub local_image: Option<String>,
-    /// In the sideboard of the chosen (or latest) version; never for the
-    /// opponent's cards.
-    pub is_sideboard: bool,
+    /// Copies in the main deck of the chosen (or latest) version; across
+    /// several versions, the most any runs. Zero for the opponent's cards.
+    pub main_qty: u32,
+    /// Copies in the sideboard, counted as `main_qty` is.
+    pub sideboard_qty: u32,
     /// Games with a row for the card; for the opponent's cards, every local
     /// game under the same filters (their rows exist only when a signal
     /// fired).

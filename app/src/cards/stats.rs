@@ -83,7 +83,8 @@ pub struct CardStatView {
     pub card_type: Option<String>,
     pub image: Option<String>,
     pub local_image: Option<String>,
-    pub is_sideboard: bool,
+    pub main_qty: u32,
+    pub sideboard_qty: u32,
     pub total_games: u32,
     pub total_possible: u32,
     pub total_kept: u32,
@@ -183,7 +184,8 @@ pub fn stat_view(stat: CardStat) -> CardStatView {
         card_type: stat.card_type,
         image: stat.image,
         local_image: stat.local_image,
-        is_sideboard: stat.is_sideboard,
+        main_qty: stat.main_qty,
+        sideboard_qty: stat.sideboard_qty,
         total_games: stat.total_games,
         total_possible: stat.total_possible,
         total_kept: stat.total_kept,
@@ -578,7 +580,8 @@ mod tests {
         assert_eq!(row["type"], "Instant");
         assert_eq!(row["oracleId"], "q-oracle");
         assert_eq!(row["colorIdentity"], "R");
-        assert_eq!(row["isSideboard"], false);
+        assert_eq!(row["mainQty"], 0);
+        assert_eq!(row["sideboardQty"], 0);
         assert_eq!(row["totalFreeCast"], 2);
         assert_eq!(row["inferredGames"], 1);
         assert_eq!(row["pregameLost"], 0);

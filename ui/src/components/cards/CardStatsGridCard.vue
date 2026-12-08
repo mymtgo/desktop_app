@@ -121,7 +121,7 @@ const winColour = (key: ShrinkKey) => winRateClass(winPct(key), props.perspectiv
       <div class="flex items-start gap-1.5">
         <span class="min-w-0 flex-1 truncate text-sm font-medium" :title="stat.name">{{ stat.name }}</span>
         <span
-          v-if="stat.isSideboard"
+          v-if="stat.sideboardQty > 0"
           class="shrink-0 rounded border border-black/40 bg-muted px-1 py-0.5 text-[10px] leading-none text-muted-foreground"
         >
           SB

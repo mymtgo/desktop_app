@@ -9,7 +9,7 @@ import {
   TYPE_FILTER_STORAGE_KEY,
 } from './typeFilter'
 
-const stat = (type: string | null, isSideboard = false) => ({ type, isSideboard })
+const stat = (type: string | null, mainQty = 1, sideboardQty = 0) => ({ type, mainQty, sideboardQty })
 
 describe('filter keys', () => {
   it('lists the types then Sideboard', () => {
@@ -29,10 +29,24 @@ describe('filter keys', () => {
 })
 
 describe('passesTypeFilter', () => {
-  it('lets a sideboard card follow only the Sideboard toggle', () => {
+  it('lets a sideboard-only card follow only the Sideboard toggle', () => {
     const noCreatures = { ...ALL_ENABLED, Creature: false }
-    expect(passesTypeFilter(stat('Creature', true), noCreatures)).toBe(true)
-    expect(passesTypeFilter(stat('Creature', true), { ...ALL_ENABLED, Sideboard: false })).toBe(false)
+    expect(passesTypeFilter(stat('Creature', 0, 1), noCreatures)).toBe(true)
+    expect(passesTypeFilter(stat('Creature', 0, 1), { ...ALL_ENABLED, Sideboard: false })).toBe(false)
+    const none = Object.fromEntries(FILTER_KEYS.map((key) => [key, false])) as typeof ALL_ENABLED
+    expect(passesTypeFilter(stat(null, 0, 1), none)).toBe(false)
+  })
+
+  it('shows a card in both the main deck and the sideboard under either toggle', () => {
+    const split = stat('Creature', 3, 1)
+    expect(passesTypeFilter(split, { ...ALL_ENABLED, Sideboard: false })).toBe(true)
+    expect(passesTypeFilter(split, { ...ALL_ENABLED, Creature: false })).toBe(true)
+    expect(passesTypeFilter(split, { ...ALL_ENABLED, Creature: false, Sideboard: false })).toBe(false)
+  })
+
+  it('lets a card in neither list (the opponent side) follow its type', () => {
+    expect(passesTypeFilter(stat('Creature', 0, 0), { ...ALL_ENABLED, Sideboard: false })).toBe(true)
+    expect(passesTypeFilter(stat('Creature', 0, 0), { ...ALL_ENABLED, Creature: false })).toBe(false)
   })
 
   it('hides a maindeck card whose category is off', () => {
@@ -49,7 +63,7 @@ describe('passesTypeFilter', () => {
 
 describe('presentFilterKeys', () => {
   it('lists only the types present, with Sideboard for a sideboard card', () => {
-    const present = presentFilterKeys([stat('Basic Land'), stat('Instant', true), stat(null)])
+    const present = presentFilterKeys([stat('Basic Land'), stat('Instant', 0, 1), stat(null)])
     expect(present).toEqual(new Set(['Land', 'Instant', 'Sideboard']))
   })
 })

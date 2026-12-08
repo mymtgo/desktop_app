@@ -112,7 +112,8 @@ function stat(fields: Partial<CardStatView>): CardStatView {
       type: 'Instant',
       image: null,
       localImage: null,
-      isSideboard: true,
+      mainQty: 0,
+      sideboardQty: 1,
       ...fields,
     } as Record<string, unknown>,
     { get: (target, key) => (key in target ? target[key as string] : 0) },
@@ -216,7 +217,7 @@ describe('the screenshots (0.x DeckScreenshot, LeagueScreenshot, CardStatScreens
 
   it('the card stat screenshot without an image or archetype', async () => {
     const { html, text } = await render(CardStatScreenshot, {
-      stat: stat({ isSideboard: false }),
+      stat: stat({ sideboardQty: 0 }),
       visibleColumns: DEFAULT_VISIBILITY,
       timeframeLabel: 'All time',
     })
