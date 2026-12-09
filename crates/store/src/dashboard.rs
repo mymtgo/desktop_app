@@ -27,6 +27,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::StoreError;
 use crate::deck_pages::{DeckSummary, header_sql, summary_row, version_tallies};
+use crate::limited_decks::mtgo_run_deck_sql;
 use crate::names::stored_outcome;
 use crate::platform::{Platform, account_of_platform};
 use crate::read::{MATCH_ROW_SELECT, MatchRow, match_row};
@@ -719,12 +720,18 @@ pub fn has_matches(
         .query_row(params![account, platform], |row| row.get(0))?)
 }
 
-/// The deck of each match token of the JSON array `?1`.
-const DECKS_OF_TOKENS: &str = "
-SELECT m.token, d.id, d.name FROM matches m
+/// The deck of each match token of the JSON array `?1`. Never an MTGO
+/// limited run's `limited:` deck: its matches read as they did before those
+/// runs had a deck.
+fn decks_of_tokens_sql() -> String {
+    format!(
+        "SELECT m.token, d.id, d.name FROM matches m
 JOIN deck_versions v ON v.id = m.deck_version_id
 JOIN decks d ON d.id = v.deck_id
-WHERE m.token IN (SELECT value FROM json_each(?1))";
+WHERE m.token IN (SELECT value FROM json_each(?1)) AND NOT {mtgo_run}",
+        mtgo_run = mtgo_run_deck_sql("d")
+    )
+}
 
 /// The Recent matches widget (0.x `RecentMatchesWidget`): the latest 5
 /// complete matches in `range`, newest first.
@@ -761,7 +768,7 @@ pub fn recent_matches(
     let tokens: Vec<&str> = rows.iter().map(|row| row.token.as_str()).collect();
     let mut decks: HashMap<String, (i64, String)> = HashMap::new();
     {
-        let mut stmt = conn.prepare_cached(DECKS_OF_TOKENS)?;
+        let mut stmt = conn.prepare_cached(&decks_of_tokens_sql())?;
         let found = stmt.query_map([serde_json::to_string(&tokens)?], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -799,7 +806,8 @@ pub struct WindowMatch {
     pub outcome: Outcome,
     pub started_at: i64,
     /// The player's own deck group: its archetype when the deck has one,
-    /// else the deck. `None` for a match without a deck.
+    /// else the deck. `None` for a match without a deck, or on an MTGO
+    /// limited run's `limited:` deck.
     pub deck: Option<DeckLabel>,
 }
 
@@ -808,12 +816,13 @@ fn window_matches_sql() -> String {
         "SELECT m.token, m.format, m.outcome, m.started_at, d.id, d.name, a.id, a.name
 FROM listed_matches m
 LEFT JOIN deck_versions v ON v.id = m.deck_version_id
-LEFT JOIN decks d ON d.id = v.deck_id
+LEFT JOIN decks d ON d.id = v.deck_id AND NOT {mtgo_run}
 LEFT JOIN archetypes a ON a.id = d.archetype_id
 WHERE {COMPLETE_IN_WINDOW} AND {of_account} AND {by_format}
 ORDER BY m.started_at, m.id",
         of_account = of_account(6),
-        by_format = format_sql(4, 5)
+        by_format = format_sql(4, 5),
+        mtgo_run = mtgo_run_deck_sql("d")
     )
 }
 
@@ -1016,18 +1025,21 @@ pub struct RecentDeck {
 
 /// The account's (`?1`, every account's when NULL) unarchived decks with a
 /// complete match of the format (`?2`, `?3`), by their latest match start,
-/// `?4` of them.
+/// `?4` of them. Never an MTGO limited run's `limited:` deck: its run is a
+/// Recent drafts entry, and the deck pages do not show it.
 fn recent_deck_ids_sql() -> String {
     format!(
         "SELECT v.deck_id, MAX(m.started_at) AS last_played FROM listed_matches m
 JOIN deck_versions v ON v.id = m.deck_version_id
 JOIN decks d ON d.id = v.deck_id
 WHERE m.state = 'complete' AND {of_account} AND d.archived_at IS NULL AND {by_format}
+  AND NOT {mtgo_run}
 GROUP BY v.deck_id
 ORDER BY last_played DESC, v.deck_id DESC
 LIMIT ?4",
         of_account = of_account(5),
-        by_format = format_sql(2, 3)
+        by_format = format_sql(2, 3),
+        mtgo_run = mtgo_run_deck_sql("d")
     )
 }
 

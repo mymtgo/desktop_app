@@ -28,6 +28,16 @@ import {
   TOOLTIP_DECK_ROWS,
   trendStyle,
   TREND_COLOURS,
+  changeDirection,
+  changeTextClass,
+  countText,
+  chartRangeSummary,
+  deckRangeRows,
+  matchesText,
+  outcomeRecord,
+  rateMove,
+  spanText,
+  sumRecord,
 } from './charts'
 
 function day(date: string, wins: number, losses: number, draws = 0, trend: number | null = null) {
@@ -476,5 +486,124 @@ describe('deckRecord', () => {
   it('is wins and losses, with draws only when there are any', () => {
     expect(deckRecord({ wins: 3, losses: 1, draws: 0 })).toBe('3-1')
     expect(deckRecord({ wins: 3, losses: 1, draws: 2 })).toBe('3-1-2')
+  })
+})
+
+describe('sumRecord', () => {
+  it('sums the records and counts draws as played in the rate', () => {
+    expect(sumRecord([day('2026-03-01', 2, 1), day('2026-03-02', 1, 0, 1)])).toEqual({ wins: 3, losses: 1, draws: 1, rate: 60 })
+  })
+
+  it('has no rate without matches', () => {
+    expect(sumRecord([day('2026-03-01', 0, 0)]).rate).toBeNull()
+  })
+})
+
+describe('rateMove', () => {
+  it('reads the start, the end and the change', () => {
+    expect(rateMove(52, 58)).toEqual({ text: '52% \u2192 58%', change: '+6 pts', direction: 'up' })
+    expect(rateMove(60, 55)).toEqual({ text: '60% \u2192 55%', change: '-5 pts', direction: 'down' })
+    expect(rateMove(50, 50)).toMatchObject({ change: 'No change', direction: 'none' })
+  })
+
+  it('is only the end without a start', () => {
+    expect(rateMove(null, 40)).toEqual({ text: '40%', change: null, direction: 'none' })
+  })
+
+  it('colours the change by its direction', () => {
+    expect(changeTextClass('up')).toBe('text-success')
+    expect(changeTextClass('down')).toBe('text-destructive')
+    expect(changeTextClass('none')).toBe('opacity-70')
+  })
+})
+
+describe('matchesText', () => {
+  it('says match or matches', () => {
+    expect(matchesText(1)).toBe('1 match')
+    expect(matchesText(12)).toBe('12 matches')
+  })
+})
+
+describe('chartRangeSummary', () => {
+  const deck = (name: string, wins: number, losses: number) => ({ key: name, name, wins, losses, draws: 0 })
+  const points = chartPoints(
+    [
+      { ...day('2026-03-01', 1, 1, 0, 50), decks: [deck('Burn', 1, 1)] },
+      { ...day('2026-03-02', 2, 0, 0, 75), decks: [deck('Tron', 2, 0)] },
+      day('2026-03-03', 0, 0, 0, 75),
+      { ...day('2026-03-04', 1, 2, 1, 57), decks: [deck('Burn', 1, 2)] },
+    ],
+    1,
+  )
+
+  it('sums the range, both ends included, with the trend going in and after', () => {
+    const summary = chartRangeSummary(points, { from: 1, to: 3 })
+    expect(summary).toMatchObject({
+      record: { wins: 3, losses: 2, draws: 1, rate: 50 },
+      trend: { text: '50% \u2192 57%', change: '+7 pts', direction: 'up' },
+    })
+    expect(summary?.heading).toContain('6 matches')
+    expect(summary?.heading).toContain(bucketLabel({ date: '2026-03-02', endDate: '2026-03-04' }))
+    expect(summary?.decks.map((d) => [d.name, d.wins, d.losses])).toEqual([
+      ['Burn', 1, 2],
+      ['Tron', 2, 0],
+    ])
+  })
+
+  it('has only the end trend for a range from the first point', () => {
+    expect(chartRangeSummary(points, { from: 0, to: 1 })?.trend).toEqual({ text: '75%', change: null, direction: 'none' })
+  })
+
+  it('has no trend before the first match, and no summary past the points', () => {
+    const early = chartPoints([day('2026-03-01', 0, 0), day('2026-03-02', 0, 0)], 1)
+    expect(chartRangeSummary(early, { from: 0, to: 1 })).toMatchObject({ trend: null, record: { rate: null } })
+    expect(chartRangeSummary(points, { from: 5, to: 6 })).toBeNull()
+  })
+})
+
+describe('deckRangeRows', () => {
+  const line = (key: string, days: [number, number][]) => ({
+    key,
+    name: key,
+    points: chartPoints(
+      days.map(([wins, losses], index) => day(`2026-03-0${index + 1}`, wins, losses)),
+      1,
+    ),
+  })
+
+  it('sums each line over the range, most matches first, and leaves out lines without a match in it', () => {
+    const rows = deckRangeRows(
+      [line('A', [[1, 0], [0, 1], [0, 0]]), line('B', [[0, 0], [2, 1], [1, 0]]), line('C', [[3, 0], [0, 0], [0, 0]])],
+      { from: 1, to: 2 },
+    )
+    expect(rows.map((row) => [row.name, row.wins, row.losses])).toEqual([
+      ['B', 3, 1],
+      ['A', 0, 1],
+    ])
+  })
+})
+
+describe('the shared range helpers', () => {
+  it('changeDirection compares two values', () => {
+    expect(changeDirection(1, 2)).toBe('up')
+    expect(changeDirection(2, 1)).toBe('down')
+    expect(changeDirection(2, 2)).toBe('none')
+  })
+
+  it('countText picks the noun by the size of the count', () => {
+    expect(countText(1, 'step', 'steps')).toBe('1 step')
+    expect(countText(-1, 'step', 'steps')).toBe('-1 step')
+    expect(countText(0, 'step', 'steps')).toBe('0 steps')
+    expect(countText(3, 'stretch', 'stretches')).toBe('3 stretches')
+  })
+
+  it('spanText joins two different ends and keeps one when they match', () => {
+    expect(spanText('4 Nov', '4 Nov')).toBe('4 Nov')
+    expect(spanText('4 Nov', '17 Nov')).toBe('4 Nov \u2013 17 Nov')
+  })
+
+  it('outcomeRecord counts wins, losses and draws, and draws count as played', () => {
+    expect(outcomeRecord(['win', 'loss', 'win', 'draw', 'unknown'])).toEqual({ wins: 2, losses: 1, draws: 1, rate: 50 })
+    expect(outcomeRecord([])).toEqual({ wins: 0, losses: 0, draws: 0, rate: null })
   })
 })

@@ -28,6 +28,7 @@ use sync_bundles::league::{ARENA_COURSE_DECK_PREFIX, ArenaRunBundle};
 
 use crate::StoreError;
 use crate::arena_courses::{CourseObservation, latest_pool, observations};
+use crate::limited_decks::{RunDeck, RunRegisteredDeck, link_run_deck};
 
 /// Sync every Arena account's runs.
 pub fn sync_all_arena_runs(tx: &Transaction, now_ms: i64) -> Result<(), StoreError> {
@@ -859,85 +860,29 @@ fn link_course_deck(
     let Some(course_id) = &run.course_id else {
         return Ok(());
     };
-    let mtgo_id = format!("{ARENA_COURSE_DECK_PREFIX}{course_id}");
-    let existing: Option<(i64, Option<i64>)> = tx
-        .prepare_cached("SELECT id, account_id FROM decks WHERE mtgo_id = ?1")?
-        .query_row([&mtgo_id], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?;
-    let deck_id = match existing {
-        Some((_, Some(owner))) if owner != account_id => return Ok(()),
-        Some((deck_id, owner)) => {
-            if owner.is_none() {
-                tx.prepare_cached("UPDATE decks SET account_id = ?2 WHERE id = ?1")?
-                    .execute(params![deck_id, account_id])?;
-            }
-            deck_id
-        }
-        None if run.decks.is_empty() => return Ok(()),
-        None => tx
-            .prepare_cached(
-                "INSERT INTO decks (mtgo_id, account_id, name, format, created_at, updated_at,
-                     source)
-                 VALUES (?1, ?2, ?3, 'Limited', ?4, ?4, 'file')
-                 RETURNING id",
-            )?
-            .query_row(params![mtgo_id, account_id, run.name, now_ms], |row| {
-                row.get(0)
-            })?,
-    };
-
-    let mut version_by_token: HashMap<&str, i64> = HashMap::new();
-    let mut newest: Option<i64> = None;
+    let mut decks = Vec::new();
     for deck in &run.decks {
         let captured_at = observed_at
             .get(&(deck.file_id, deck.offset))
             .copied()
             .unwrap_or_default();
-        let signature =
-            crate::limited::registered(&deck.token, captured_at, deck_cards(deck)).signature;
-        let version_id: i64 = tx
-            .prepare_cached(
-                "INSERT INTO deck_versions (deck_id, signature, modified_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (deck_id, signature) DO UPDATE
-                     SET modified_at = MIN(modified_at, excluded.modified_at)
-                 RETURNING id",
-            )?
-            .query_row(params![deck_id, signature, captured_at], |row| row.get(0))?;
-        version_by_token.insert(deck.token.as_str(), version_id);
-        newest = Some(version_id);
+        decks.push(RunRegisteredDeck {
+            match_token: deck.token.clone(),
+            signature: crate::limited::registered(&deck.token, captured_at, deck_cards(deck))
+                .signature,
+            captured_at,
+        });
     }
-    if newest.is_none() {
-        newest = tx
-            .prepare_cached(
-                "SELECT id FROM deck_versions WHERE deck_id = ?1
-                 ORDER BY modified_at DESC, id DESC LIMIT 1",
-            )?
-            .query_row([deck_id], |row| row.get(0))
-            .optional()?;
-    }
-    tx.prepare_cached(
-        "UPDATE leagues SET deck_id = ?2, deck_version_id = ?3
-         WHERE id = ?1 AND (deck_id IS NOT ?2 OR deck_version_id IS NOT ?3)",
-    )?
-    .execute(params![league_id, deck_id, newest])?;
-
-    for token in &run.match_tokens {
-        let (version, may_move) = match version_by_token.get(token.as_str()) {
-            Some(version) => (Some(*version), true),
-            None => (newest, false),
-        };
-        let Some(version) = version else {
-            continue;
-        };
-        tx.prepare_cached(
-            "UPDATE matches SET deck_version_id = ?2
-             WHERE token = ?1 AND deck_version_id IS NOT ?2
-               AND (deck_version_id IS NULL
-                    OR (?3 AND deck_version_id IN (SELECT id FROM deck_versions
-                                                   WHERE deck_id = ?4)))",
-        )?
-        .execute(params![token, version, may_move, deck_id])?;
-    }
+    let course_deck = RunDeck {
+        account_id,
+        mtgo_id: format!("{ARENA_COURSE_DECK_PREFIX}{course_id}"),
+        name: &run.name,
+        league_id: Some(league_id),
+        decks: &decks,
+        match_tokens: &run.match_tokens,
+        may_create: true,
+    };
+    link_run_deck(tx, &course_deck, now_ms)?;
     Ok(())
 }
 

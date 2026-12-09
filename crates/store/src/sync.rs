@@ -19,8 +19,8 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::Value;
 use sync_bundles::endstep_cards::{EndstepDeckCard, endstep_signature};
 use sync_bundles::league::{
-    ArenaRunBundle, DraftInput, LeagueBundleInput, PickInput, PulledLeagueFields, RunSnapshot,
-    SnapshotInput, arena_run_bundle,
+    ArenaRunBundle, DraftInput, DraftRun, LeagueBundleInput, PickInput, PulledLeagueFields,
+    RunSnapshot, SnapshotInput, TournamentRef, arena_run_bundle,
 };
 use sync_bundles::match_bundle::{
     ArchetypeSide, CardRowInput, CastInput, DeckRow, FrameInput, MatchBundleInput, MatchGameInput,
@@ -29,15 +29,18 @@ use sync_bundles::{
     ArenaPlayerFields, BundlePlatform, Carry, DeckParts, EndstepCardRef, EndstepRankedFields,
     GuideCardInput, GuideInput, LEAGUE_CARRY, NoteInput, UNPLACED_ARCHETYPE_UUID,
     UNPLACED_ARCHETYPES, UNPLACED_GUIDES, UNPLACED_NOTES, bundle_hash, canonical_json,
-    deck_client_id, guides_section, notes_section, read_guides, read_notes,
+    deck_client_id, draft_run_client_id, guides_section, notes_section, read_guides, read_notes,
 };
 
 use crate::api_reads::held_until;
+use crate::draft_saves::limited_deck_sql;
 use crate::game_sync::Side;
 use crate::import::{PulledMatch, import_pulled_match};
 use crate::import_decks::{ImportedDeck, import_pulled_deck};
 use crate::import_leagues::{ImportedLeague, import_pulled_league};
 use crate::import_limited::{ImportedLimited, LegacyDraft, LegacyLimitedDeck, import_limited_rows};
+use crate::league_sync::{LeagueOwner, state_str};
+use crate::leagues::{RunFilter, stored_tournament_drafts};
 use crate::platform::{account_of_mtgo, account_of_platform};
 use crate::{Connection, StoreError};
 
@@ -1102,6 +1105,9 @@ fn pulled_league(
     timezone: Tz,
     now_ms: i64,
 ) -> Result<u32, StoreError> {
+    if let Some(run) = &pulled.draft_run {
+        return pulled_draft_run(tx, client_id, pulled, run, hash, carry, timezone, now_ms);
+    }
     let before = match manual_league_id(tx, client_id)? {
         Some(league_id) => Some((league_id, !unedited_leagues(tx, &[league_id])?.is_empty())),
         None => None,
@@ -1123,6 +1129,147 @@ fn pulled_league(
     }
     crate::sync_player::apply_league_fields(tx, client_id, &pulled.player, timezone, now_ms)?;
     Ok(changed)
+}
+
+/// A pulled draft run (draft sync spec section C): a draft no league holds,
+/// never a `leagues` row. Its draft and picks go through the limited import
+/// with no league, and its registered decks are placed by their matches
+/// (again once the matches are here, `PulledSnapshots`). Linked to a
+/// tournament, the tournament's row is made when missing (the bundle's name,
+/// no account: `sync_tournaments` adopts it once the matches arrive), or a
+/// synthesized row takes the bundle's name; the link is kept on the pulled
+/// draft (`synced_tournament_event_id`, cleared when the bundle has no
+/// tournament or was removed) for the league sync's refold, which the
+/// tracker runs after every pulled league. A draft this device's log holds
+/// is its own: an echo of its bundle changes nothing but the recorded pull.
+#[allow(clippy::too_many_arguments)]
+fn pulled_draft_run(
+    tx: &Transaction,
+    client_id: &str,
+    pulled: &PulledLeague,
+    run: &DraftRun,
+    hash: &str,
+    carry: &str,
+    timezone: Tz,
+    now_ms: i64,
+) -> Result<u32, StoreError> {
+    for legacy in &pulled.drafts {
+        let own: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM drafts WHERE draft_token = ?1 AND source = 'log')",
+            )?
+            .query_row([&legacy.draft.token], |row| row.get(0))?;
+        if own {
+            return record_pulled(tx, SyncType::League, client_id, hash, carry, now_ms);
+        }
+    }
+    let removed = pulled.player.removed_at_ms.is_some();
+    if !removed {
+        // A removed bundle is the sender's draft joining a league: the
+        // league's bundle carries the draft from then on, so this one only
+        // clears the link (its copy of the draft has no league and would
+        // take the draft out of it, whichever bundle comes first).
+        let limited = ImportedLimited {
+            drafts: pulled.drafts.clone(),
+            decks: pulled.decks.clone(),
+            league_keys: None,
+        };
+        import_limited_rows(tx, &limited, now_ms)?;
+    }
+    for legacy in &pulled.drafts {
+        type PulledDraft = (i64, Option<i64>, Option<i64>, Option<String>);
+        let pulled_draft: Option<PulledDraft> = tx
+            .prepare_cached(
+                "SELECT id, COALESCE(ended_at, started_at), synced_tournament_event_id,
+                     synced_tournament_name
+                 FROM drafts WHERE draft_token = ?1 AND source = 'imported'",
+            )?
+            .query_row([&legacy.draft.token], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()?;
+        let Some((draft_id, ended_at, held_event, held_name)) = pulled_draft else {
+            continue;
+        };
+        let (event_id, name) = match &run.tournament {
+            Some(tournament) if !removed => {
+                let started_at = ended_at.unwrap_or(pulled.league.started_at_ms);
+                let format = Some(pulled.league.format.as_str()).filter(|code| !code.is_empty());
+                ensure_pulled_tournament(tx, tournament, format, started_at, timezone)?;
+                (Some(tournament.mtgo_event_id), sent_name(tournament))
+            }
+            _ => (None, None),
+        };
+        if (held_event, held_name.as_deref()) != (event_id, name) {
+            tx.prepare_cached(
+                "UPDATE drafts SET synced_tournament_event_id = ?2, synced_tournament_name = ?3
+                 WHERE id = ?1",
+            )?
+            .execute(params![draft_id, event_id, name])?;
+        }
+    }
+    record_pulled(tx, SyncType::League, client_id, hash, carry, now_ms)
+}
+
+/// The event's name a draft run's bundle sent: the sender's log name, never
+/// a blank one.
+fn sent_name(tournament: &TournamentRef) -> Option<&str> {
+    tournament
+        .name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// The `tournaments` row of a pulled draft run's tournament: made when
+/// missing (the bundle's name, else the synthesized one; the bundle's
+/// format; no account, starting at the draft's end), else a synthesized
+/// name replaced by the bundle's and a missing format filled.
+fn ensure_pulled_tournament(
+    tx: &Transaction,
+    tournament: &TournamentRef,
+    format: Option<&str>,
+    started_at: i64,
+    timezone: Tz,
+) -> Result<(), StoreError> {
+    let event_id = tournament.mtgo_event_id;
+    let name = sent_name(tournament);
+    let stored: Option<bool> = tx
+        .prepare_cached("SELECT name_synthesized FROM tournaments WHERE mtgo_event_id = ?1")?
+        .query_row([event_id], |row| row.get(0))
+        .optional()?;
+    match (stored, name) {
+        (None, Some(name)) => {
+            tx.prepare_cached(
+                "INSERT INTO tournaments (mtgo_event_id, account_id, name, format, started_at,
+                     name_synthesized)
+                 VALUES (?1, NULL, ?2, ?3, ?4, 0)",
+            )?
+            .execute(params![event_id, name, format, started_at])?;
+        }
+        (None, None) => {
+            let synthesized = leagues::tournament_name(event_id, started_at, timezone);
+            tx.prepare_cached(
+                "INSERT INTO tournaments (mtgo_event_id, account_id, name, format, started_at,
+                     name_synthesized)
+                 VALUES (?1, NULL, ?2, ?3, ?4, 1)",
+            )?
+            .execute(params![event_id, synthesized, format, started_at])?;
+        }
+        (Some(true), Some(name)) => {
+            tx.prepare_cached(
+                "UPDATE tournaments SET name = ?2, name_synthesized = 0 WHERE mtgo_event_id = ?1",
+            )?
+            .execute(params![event_id, name])?;
+        }
+        (Some(_), _) => {}
+    }
+    if stored.is_some() && format.is_some() {
+        tx.prepare_cached(
+            "UPDATE tournaments SET format = ?2 WHERE mtgo_event_id = ?1 AND format IS NULL",
+        )?
+        .execute(params![event_id, format])?;
+    }
+    Ok(())
 }
 
 /// A pulled Arena match's run (cross-device sync spec section 8): the run
@@ -1817,6 +1964,9 @@ pub struct PulledLeague {
     pub decks: Vec<LegacyLimitedDeck>,
     /// The bundle's player fields (spec 6.3).
     pub player: sync_bundles::PulledLeagueFields,
+    /// A draft outside a league (draft sync spec section C): imported with
+    /// no `leagues` row, its tournament link kept on the draft.
+    pub draft_run: Option<DraftRun>,
 }
 
 /// The 0.x id a pulled league or draft is imported under: negative (0.x ids
@@ -1902,7 +2052,7 @@ pub fn deck_touch_key(
 /// `limited:` either way) on the free tier. In client id order.
 pub fn deck_candidates(conn: &Connection, tier: Tier) -> Result<Vec<DeckCandidate>, StoreError> {
     let supporter = tier == Tier::Supporter;
-    let mut statement = conn.prepare_cached(
+    let mut statement = conn.prepare_cached(&format!(
         "SELECT d.id, d.mtgo_id, d.name, d.original_name, d.format, d.color_identity,
              d.cover_catalog_id, d.source = 'file', d.updated_at, d.cloud_sync_enabled,
              (SELECT COUNT(*) FROM deck_versions v WHERE v.deck_id = d.id),
@@ -1916,8 +2066,9 @@ pub fn deck_candidates(conn: &Connection, tier: Tier) -> Result<Vec<DeckCandidat
                       d.pulled_platform)
          FROM decks d
          WHERE d.archived_at IS NULL AND d.mtgo_id NOT LIKE 'limited:league-%'
-           AND (?1 OR d.mtgo_id NOT LIKE 'limited:%')",
-    )?;
+           AND (?1 OR NOT {limited})",
+        limited = limited_deck_sql("d")
+    ))?;
     let rows = statement.query_map([supporter], |row| {
         let mtgo_id: String = row.get(1)?;
         let updated_at: i64 = row.get(8)?;
@@ -2147,7 +2298,7 @@ pub fn known_ids(
             .into_iter()
             .map(|candidate| candidate.client_id)
             .collect()),
-        SyncType::League => Ok(league_candidates(conn, tier)?
+        SyncType::League => Ok(league_type_candidates(conn, tier)?
             .into_iter()
             .map(|candidate| candidate.client_id)
             .collect()),
@@ -2256,7 +2407,7 @@ pub fn pending_count(
         SyncType::League => {
             let rows = synced_rows(conn, sync_type)?;
             let mut pending = 0;
-            for candidate in league_candidates(conn, tier(conn)?)? {
+            for candidate in league_type_candidates(conn, tier(conn)?)? {
                 if candidate.owned
                     && is_league_pending(conn, &candidate, rows.get(&candidate.client_id))?
                 {
@@ -2433,7 +2584,8 @@ pub fn held_deck_name(conn: &Connection) -> Result<Option<String>, StoreError> {
 /// The Account page's deck list (0.x `BuildDeckSyncList`): the constructed
 /// decks of the accounts `account_ids`, plus pulled Arena or Endstep decks
 /// still waiting for their account (`pulled_platform`); every deck of every
-/// platform when `None`; never limited or archived. Enabled first, then the most
+/// platform when `None`; never limited or archived, except a saved draft
+/// deck whose slot is on (so it can be turned off). Enabled first, then the most
 /// recently played, then by name.
 pub fn deck_sync_list(
     conn: &Connection,
@@ -2441,18 +2593,20 @@ pub fn deck_sync_list(
 ) -> Result<Vec<DeckSyncRow>, StoreError> {
     let account_ids: Option<String> =
         account_ids.map(|ids| serde_json::Value::from(ids.to_vec()).to_string());
-    let mut statement = conn.prepare_cached(
+    let mut statement = conn.prepare_cached(&format!(
         "SELECT d.id, d.name, d.format, d.mtgo_id, d.cloud_sync_enabled,
              (SELECT MAX(m.started_at) FROM matches m
               JOIN deck_versions v ON v.id = m.deck_version_id WHERE v.deck_id = d.id) AS played,
              COALESCE(a.platform, d.pulled_platform)
          FROM decks d
          LEFT JOIN accounts a ON a.id = d.account_id
-         WHERE d.archived_at IS NULL AND d.mtgo_id NOT LIKE 'limited:%' AND d.format <> 'Limited'
+         WHERE d.archived_at IS NULL
+           AND (NOT {limited} OR (mtgo_draft_save(d.format, d.name) AND d.cloud_sync_enabled = 1))
            AND (?1 IS NULL OR d.account_id IN (SELECT value FROM json_each(?1))
                 OR (d.account_id IS NULL AND d.pulled_platform IS NOT NULL))
          ORDER BY d.cloud_sync_enabled DESC, played DESC, d.name, d.id",
-    )?;
+        limited = limited_deck_sql("d")
+    ))?;
     let rows = statement.query_map([account_ids], |row| {
         let mtgo_id: String = row.get(3)?;
         Ok(DeckSyncRow {
@@ -2685,10 +2839,11 @@ pub fn match_candidates(
          JOIN accounts a ON a.id = m.account_id
          LEFT JOIN leagues l ON l.id = m.league_id
          WHERE m.state IN ('complete', 'abandoned') AND m.detached_at IS NULL
-           AND d.cloud_sync_enabled = 1 AND (?1 OR d.mtgo_id NOT LIKE 'limited:%')
+           AND d.cloud_sync_enabled = 1 AND (?1 OR NOT {limited})
            AND COALESCE(m.ended_at, m.last_activity_at) <= ?2
          ORDER BY m.token",
-        match_key_columns()
+        match_key_columns(),
+        limited = limited_deck_sql("d")
     );
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(params![supporter, held_until(now_ms)], |row| {
@@ -2735,7 +2890,7 @@ pub fn league_candidates(conn: &Connection, tier: Tier) -> Result<Vec<RowCandida
          FROM leagues l JOIN decks d ON d.id = l.deck_id
          WHERE l.token IS NOT NULL AND l.sync_client_id IS NOT NULL
            AND (l.detached_at IS NULL OR l.removed_at IS NOT NULL)
-           AND d.cloud_sync_enabled = 1 AND (?1 OR d.mtgo_id NOT LIKE 'limited:%')
+           AND d.cloud_sync_enabled = 1 AND (?1 OR NOT {limited})
            AND ((l.run_key NOT LIKE 'arena:%'
                  AND (l.account_id IS NULL OR {league_mtgo})
                  AND (d.account_id IS NULL OR {deck_mtgo}))
@@ -2745,6 +2900,7 @@ pub fn league_candidates(conn: &Connection, tier: Tier) -> Result<Vec<RowCandida
         league_mtgo = account_of_mtgo("l.account_id"),
         deck_mtgo = account_of_mtgo("d.account_id"),
         league_arena = account_of_platform("l.account_id", "'arena'"),
+        limited = limited_deck_sql("d"),
     ))?;
     let rows = statement.query_map([supporter], |row| {
         let own_source: bool = row.get(2)?;
@@ -2795,6 +2951,282 @@ pub fn league_candidates(conn: &Connection, tier: Tier) -> Result<Vec<RowCandida
     Ok(candidates)
 }
 
+/// Every row of the league type: the leagues, then the drafts outside a
+/// league (`draft_candidates`).
+fn league_type_candidates(conn: &Connection, tier: Tier) -> Result<Vec<RowCandidate>, StoreError> {
+    let mut candidates = league_candidates(conn, tier)?;
+    candidates.extend(draft_candidates(conn, tier)?);
+    candidates.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+    Ok(candidates)
+}
+
+/// The drafts outside a league the sync can send (draft sync spec section
+/// B), each as a league bundle under `draft_{draft token}`: on the
+/// Supporter tier only, every draft this device recorded (`source = 'log'`,
+/// never a pulled or imported one), not detached, of an MTGO account, whose
+/// run deck `limited:<draft token>` exists and is enabled for cloud sync,
+/// with no `leagues` row; plus such a draft that was sent and has since
+/// joined a league, so its removal is sent. Always owned. In client id
+/// order.
+pub fn draft_candidates(conn: &Connection, tier: Tier) -> Result<Vec<RowCandidate>, StoreError> {
+    if tier != Tier::Supporter {
+        return Ok(Vec::new());
+    }
+    let sent: HashSet<String> = synced_rows(conn, SyncType::League)?
+        .into_iter()
+        .filter(|(_, row)| row.hash.is_some())
+        .map(|(client_id, _)| client_id)
+        .collect();
+    // (draft id, draft token, account, draft state, start, last change,
+    // in a league, the stored columns of its touch key, linked to a
+    // tournament, the event's name the log gave)
+    type DraftRow = (
+        i64,
+        String,
+        Option<i64>,
+        String,
+        i64,
+        i64,
+        bool,
+        String,
+        bool,
+        Option<String>,
+    );
+    let mut drafts: Vec<DraftRow> = Vec::new();
+    {
+        let mut statement = conn.prepare_cached(&format!(
+            "SELECT d.id, d.draft_token, d.account_id, d.state,
+                 COALESCE(d.started_at, t.started_at, 0),
+                 MAX(COALESCE(d.started_at, 0), COALESCE(d.ended_at, 0),
+                     COALESCE((SELECT MAX(p.picked_at) FROM draft_picks p
+                               WHERE p.draft_id = d.id AND p.detached_at IS NULL), 0)),
+                 d.league_id IS NOT NULL,
+                 json_array(d.state,
+                     (SELECT json_group_array({PICK_KEY_COLUMNS}) FROM draft_picks p
+                      WHERE p.draft_id = d.id),
+                     d.tournament_id, t.mtgo_event_id, d.tournament_name, d.league_id,
+                     l.started_at,
+                     (SELECT json_group_array(json_array(signature, modified_at))
+                      FROM (SELECT signature, modified_at FROM deck_versions
+                            WHERE deck_id = k.id ORDER BY id))),
+                 d.tournament_id IS NOT NULL, d.tournament_name
+             FROM drafts d
+             JOIN decks k ON k.mtgo_id = 'limited:' || d.draft_token
+             LEFT JOIN tournaments t ON t.id = d.tournament_id
+             LEFT JOIN leagues l ON l.id = d.league_id
+             WHERE d.source = 'log' AND d.detached_at IS NULL AND k.cloud_sync_enabled = 1
+               AND (d.account_id IS NULL OR {mtgo})
+             ORDER BY d.id",
+            mtgo = account_of_mtgo("d.account_id"),
+        ))?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            ))
+        })?;
+        for row in rows {
+            let draft: DraftRow = row?;
+            let in_league = draft.6;
+            // A draft in a league travels in its league's bundle; its own is
+            // sent once more only to remove a copy the server holds.
+            if !in_league || sent.contains(&draft_run_client_id(&draft.1)) {
+                drafts.push(draft);
+            }
+        }
+    }
+    if drafts.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only a draft linked to a tournament can be in a tournament run: the
+    // fold runs only for their owners, and not at all when none is linked.
+    let mut owners: Vec<LeagueOwner> = Vec::new();
+    for draft in &drafts {
+        let owner = draft.2.map_or(LeagueOwner::Nobody, LeagueOwner::Account);
+        if draft.8 && !owners.contains(&owner) {
+            owners.push(owner);
+        }
+    }
+    let runs = if owners.is_empty() {
+        HashMap::new()
+    } else {
+        tournament_runs(conn, owners, None)?
+    };
+    // A removal may carry the unlinked shape (its tournament link gone):
+    // harmless, the server keys the row by its client id.
+    let mut shapes = Vec::new();
+    let mut all_tokens: Vec<String> = Vec::new();
+    for (draft_id, draft_token, _, state, started_at, changed_at, _, stored, _, log_name) in drafts
+    {
+        let shape = draft_run_shape(&draft_token, &state, runs.get(&draft_token), log_name);
+        all_tokens.extend(shape.match_tokens.iter().cloned());
+        shapes.push((draft_id, draft_token, started_at, changed_at, stored, shape));
+    }
+    // Every run's registered decks in one read, by match token, each in
+    // `bundle_snapshots` order.
+    let mut snapshots_of: HashMap<String, Vec<SnapshotInput>> = HashMap::new();
+    for snapshot in draft_run_snapshots(conn, &all_tokens)? {
+        let token = snapshot.match_token.clone().unwrap_or_default();
+        snapshots_of.entry(token).or_default().push(snapshot);
+    }
+    let mut candidates = Vec::new();
+    for (draft_id, draft_token, started_at, changed_at, stored, shape) in shapes {
+        let mut snapshots: Vec<&SnapshotInput> = shape
+            .match_tokens
+            .iter()
+            .filter_map(|token| snapshots_of.get(token))
+            .flatten()
+            .collect();
+        // The order one read of this run's tokens gives.
+        snapshots.sort_by(|a, b| {
+            (a.captured_at_ms, &a.signature, &a.match_token).cmp(&(
+                b.captured_at_ms,
+                &b.signature,
+                &b.match_token,
+            ))
+        });
+        let mut parts = format!(
+            "{stored}|{}|{}|{}|{}|{}",
+            shape.token,
+            shape.name,
+            shape.format.unwrap_or_default(),
+            shape.state,
+            shape.match_tokens.join(","),
+        );
+        for snapshot in snapshots {
+            parts.push_str(&format!(
+                "|{}:{}:{}",
+                snapshot.match_token.as_deref().unwrap_or_default(),
+                snapshot.signature,
+                snapshot.captured_at_ms
+            ));
+        }
+        candidates.push(RowCandidate {
+            row_id: draft_id,
+            client_id: draft_run_client_id(&draft_token),
+            owned: true,
+            started_at,
+            changed_at,
+            touch_key: bundle_hash(&parts),
+            edited: false,
+            platform: BundlePlatform::Mtgo,
+        });
+    }
+    candidates.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+    Ok(candidates)
+}
+
+/// A draft outside a league as its bundle shows it (draft sync spec section
+/// B).
+struct DraftRunShape {
+    /// `tournament:{event id}`, or `draft:{draft token}` when unlinked.
+    token: String,
+    name: String,
+    format: Option<String>,
+    state: String,
+    tournament: Option<TournamentRef>,
+    /// The run's matches (none when unlinked), whose registered decks the
+    /// bundle carries.
+    match_tokens: Vec<String>,
+}
+
+/// The drafts the league sync placed in a tournament, as
+/// `leagues::stored_tournament_drafts` reads them (its state rule), by
+/// draft token.
+fn tournament_runs(
+    conn: &Connection,
+    owners: Vec<LeagueOwner>,
+    run_key: Option<String>,
+) -> Result<HashMap<String, leagues::Run>, StoreError> {
+    let filter = RunFilter {
+        owners,
+        run_key,
+        ..RunFilter::default()
+    };
+    let mut runs = HashMap::new();
+    for limited in stored_tournament_drafts(conn, &filter)? {
+        if let Some(token) = limited.run.draft_token.clone() {
+            runs.insert(token, limited.run);
+        }
+    }
+    Ok(runs)
+}
+
+/// The event's name the log gave a draft's tournament
+/// (`drafts.tournament_name`), when it did.
+fn draft_log_name(conn: &Connection, draft_id: i64) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT tournament_name FROM drafts WHERE id = ?1")?
+        .query_row([draft_id], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// A draft's bundle shape: its tournament run's when the league sync linked
+/// it to one, else an unlinked draft's (`complete` once the draft is
+/// finished, else `active`). The tournament carries a name only when the
+/// log gave it (`log_name`): the receiver reads a sent name as the log's
+/// (its Swiss or elimination rule follows it), so a synthesized or stored
+/// name is left out and the receiver keeps the Swiss rule, as the log path
+/// does without a name.
+fn draft_run_shape(
+    draft_token: &str,
+    draft_state: &str,
+    run: Option<&leagues::Run>,
+    log_name: Option<String>,
+) -> DraftRunShape {
+    match run {
+        Some(run) => DraftRunShape {
+            token: run.key.clone(),
+            name: run.name.clone(),
+            format: run.format.clone(),
+            state: state_str(run.state).to_string(),
+            tournament: run.event_id.map(|event_id| TournamentRef {
+                mtgo_event_id: event_id,
+                name: log_name,
+            }),
+            match_tokens: run.match_tokens.clone(),
+        },
+        None => DraftRunShape {
+            token: format!("draft:{draft_token}"),
+            name: "Draft".to_string(),
+            format: None,
+            state: if draft_state == "finished" {
+                "complete"
+            } else {
+                "active"
+            }
+            .to_string(),
+            tournament: None,
+            match_tokens: Vec::new(),
+        },
+    }
+}
+
+/// The registered decks of a draft run's matches.
+fn draft_run_snapshots(
+    conn: &Connection,
+    match_tokens: &[String],
+) -> Result<Vec<SnapshotInput>, StoreError> {
+    if match_tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tokens = serde_json::to_string(match_tokens).expect("tokens serialise");
+    bundle_snapshots(
+        conn,
+        "m.token IN (SELECT value FROM json_each(?1))",
+        &tokens,
+    )
+}
+
 /// A league's touch key (07 spec section 10): its own columns, its matches'
 /// revisions, its draft, its picks and their notes, and its matches'
 /// registered decks, hashed. It drives the rebuild of a league v1 owns.
@@ -2809,6 +3241,14 @@ fn league_touch_key(conn: &Connection, league_id: i64) -> Result<String, StoreEr
 pub(crate) fn league_own_key(conn: &Connection, league_id: i64) -> Result<String, StoreError> {
     league_key(conn, league_id, false)
 }
+
+/// Every column of a pick (`draft_picks p`) a touch key covers: what its
+/// bundle carries, note included, so an edit in place is sent. Shared by the
+/// league key and the draft run key.
+const PICK_KEY_COLUMNS: &str = "json_array(p.ordinal, p.pack_number, p.pick_number,
+                  p.pack_id, p.direction, p.cards_available, p.picked_catalog_id,
+                  p.picked_card_id, p.reservations, p.shown_at, p.deadline_at, p.picked_at,
+                  p.note, p.detached_at)";
 
 fn league_key(conn: &Connection, league_id: i64, with_matches: bool) -> Result<String, StoreError> {
     let matches = if with_matches {
@@ -2826,10 +3266,7 @@ fn league_key(conn: &Connection, league_id: i64, with_matches: bool) -> Result<S
                   d.seat_count, d.seat_index, d.booster_catalog_id, d.state, d.pack_size,
                   d.picks_expected, d.started_at, d.ended_at))
               FROM drafts d WHERE d.league_id = l.id),
-             (SELECT json_group_array(json_array(p.ordinal, p.pack_number, p.pick_number,
-                  p.pack_id, p.direction, p.cards_available, p.picked_catalog_id,
-                  p.picked_card_id, p.reservations, p.shown_at, p.deadline_at, p.picked_at,
-                  p.note, p.detached_at))
+             (SELECT json_group_array({PICK_KEY_COLUMNS})
               FROM draft_picks p JOIN drafts d ON d.id = p.draft_id WHERE d.league_id = l.id),
              (SELECT json_group_array(json_array(m.token, s.source, s.signature,
                   s.captured_at))
@@ -3334,20 +3771,30 @@ pub fn league_bundle_input(
                 user_state: row.get(16)?,
                 user_dropped_at_ms: row.get(17)?,
                 edited_at_ms: row.get(18)?,
+                draft_run: None,
             })
         })
         .optional()?;
     let Some(mut input) = head else {
         return Ok(None);
     };
+    input.drafts = bundle_drafts(conn, "league_id = ?1", league_id)?;
+    input.snapshots = bundle_snapshots(conn, "m.league_id = ?1", &league_id)?;
+    Ok(Some(input))
+}
+
+/// The drafts of a bundle (`filter`: SQL on `drafts` binding `?1` to `id`)
+/// with their attached picks, in row order. The league path and the draft
+/// run path both read their drafts here.
+fn bundle_drafts(conn: &Connection, filter: &str, id: i64) -> Result<Vec<DraftInput>, StoreError> {
     let mut drafts: Vec<(i64, DraftInput)> = Vec::new();
     {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare_cached(&format!(
             "SELECT id, draft_token, mtgo_draft_id, pod_token, seat_count, seat_index,
                  booster_catalog_id, state, pack_size, picks_expected, started_at, ended_at
-             FROM drafts WHERE league_id = ?1 ORDER BY id",
-        )?;
-        let rows = statement.query_map([league_id], |row| {
+             FROM drafts WHERE {filter} ORDER BY id"
+        ))?;
+        let rows = statement.query_map([id], |row| {
             Ok((
                 row.get(0)?,
                 DraftInput {
@@ -3414,13 +3861,23 @@ pub fn league_bundle_input(
             draft.picks.push(pick);
         }
     }
-    input.drafts = drafts.into_iter().map(|(_, draft)| draft).collect();
-    let mut statement = conn.prepare_cached(
+    Ok(drafts.into_iter().map(|(_, draft)| draft).collect())
+}
+
+/// The registered decks of a bundle's matches (`filter`: SQL on
+/// `limited_deck_snapshots s` and `matches m` binding `?1` to `param`), in
+/// capture order.
+fn bundle_snapshots(
+    conn: &Connection,
+    filter: &str,
+    param: &dyn rusqlite::ToSql,
+) -> Result<Vec<SnapshotInput>, StoreError> {
+    let mut statement = conn.prepare_cached(&format!(
         "SELECT s.cards, s.signature, s.captured_at, m.token
          FROM limited_deck_snapshots s JOIN matches m ON m.id = s.match_id
-         WHERE m.league_id = ?1 ORDER BY s.captured_at, s.signature, m.token, s.source",
-    )?;
-    let rows = statement.query_map([league_id], |row| {
+         WHERE {filter} ORDER BY s.captured_at, s.signature, m.token, s.source"
+    ))?;
+    let rows = statement.query_map([param], |row| {
         let cards: String = row.get(0)?;
         Ok(SnapshotInput {
             cards: serde_json::from_str(&cards).unwrap_or(Value::Array(Vec::new())),
@@ -3429,10 +3886,111 @@ pub fn league_bundle_input(
             match_token: row.get(3)?,
         })
     })?;
+    let mut snapshots = Vec::new();
     for row in rows {
-        input.snapshots.push(row?);
+        snapshots.push(row?);
     }
-    Ok(Some(input))
+    Ok(snapshots)
+}
+
+/// A draft outside a league's bundle input (draft sync spec section B):
+/// kind `draft`, its start, the run deck `limited:<draft token>` and its
+/// newest version, the draft with its picks (read as the league path reads
+/// them) and the registered decks of its run's matches. Linked to a
+/// tournament it names the tournament and takes the run's state; unlinked
+/// it is `draft:{draft token}`, `Draft`. A draft that has since joined a
+/// league is sent removed, at the league's start (stored, so the hash
+/// holds). `None` when the draft is gone or detached.
+pub fn draft_bundle_input(
+    conn: &Connection,
+    draft_id: i64,
+) -> Result<Option<LeagueBundleInput>, StoreError> {
+    type Head = (
+        String,
+        Option<i64>,
+        String,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    let head: Option<Head> = conn
+        .prepare_cached(
+            "SELECT d.draft_token, d.account_id, d.state, t.mtgo_event_id,
+                 COALESCE(d.started_at, t.started_at, 0), l.started_at, k.mtgo_id,
+                 (SELECT v.signature FROM deck_versions v WHERE v.deck_id = k.id
+                  ORDER BY v.modified_at DESC, v.id DESC LIMIT 1)
+             FROM drafts d
+             LEFT JOIN tournaments t ON t.id = d.tournament_id
+             LEFT JOIN leagues l ON l.id = d.league_id
+             LEFT JOIN decks k ON k.mtgo_id = 'limited:' || d.draft_token
+             WHERE d.id = ?1 AND d.detached_at IS NULL",
+        )?
+        .query_row([draft_id], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        draft_token,
+        account_id,
+        state,
+        event_id,
+        started_at,
+        league_started_at,
+        deck,
+        signature,
+    )) = head
+    else {
+        return Ok(None);
+    };
+    let runs = match event_id {
+        Some(event_id) => tournament_runs(
+            conn,
+            vec![account_id.map_or(LeagueOwner::Nobody, LeagueOwner::Account)],
+            Some(leagues::tournament_run_key(event_id)),
+        )?,
+        None => HashMap::new(),
+    };
+    let log_name = draft_log_name(conn, draft_id)?;
+    let shape = draft_run_shape(&draft_token, &state, runs.get(&draft_token), log_name);
+    let snapshots = draft_run_snapshots(conn, &shape.match_tokens)?;
+    Ok(Some(LeagueBundleInput {
+        platform: BundlePlatform::Mtgo,
+        token: shape.token,
+        name: shape.name,
+        format: shape.format,
+        started_at_ms: started_at,
+        joined_at_ms: None,
+        dropped_at_ms: None,
+        completed_at_ms: None,
+        state: shape.state,
+        notes: None,
+        manual: false,
+        kind: "draft".to_string(),
+        set_code: None,
+        mtgo_course_id: None,
+        deck_mtgo_id: deck,
+        deck_version_signature: signature,
+        drafts: bundle_drafts(conn, "id = ?1", draft_id)?,
+        snapshots,
+        removed_at_ms: league_started_at,
+        user_state: None,
+        user_dropped_at_ms: None,
+        edited_at_ms: None,
+        draft_run: Some(DraftRun {
+            tournament: shape.tournament,
+        }),
+    }))
 }
 
 /// Whether a league is an Arena run (`arena:`): its bundle is an Arena run
@@ -3702,6 +4260,54 @@ mod tests {
         let (_dir, conn) = db("sync-never-synced");
         deck(&conn, "111", false);
         assert_eq!(pending_decks(&conn), 1);
+    }
+
+    #[test]
+    fn a_saved_draft_deck_is_not_sent_on_the_free_tier() {
+        let (_dir, conn) = db("sync-draft-save");
+        for (mtgo_id, name) in [("111", "2026.12.06-Qevent-D-01"), ("222", "Qfreeform")] {
+            conn.execute(
+                "INSERT INTO decks (mtgo_id, name, format, created_at, updated_at, source)
+                 VALUES (?1, ?2, 'CFREEFORM', ?3, ?3, 'file')",
+                params![mtgo_id, name, T],
+            )
+            .expect("deck");
+        }
+        let free: Vec<String> = deck_candidates(&conn, Tier::Free)
+            .expect("free")
+            .into_iter()
+            .map(|c| c.mtgo_id)
+            .collect();
+        assert_eq!(free, ["222"]);
+        let supporter = deck_candidates(&conn, Tier::Supporter).expect("supporter");
+        assert_eq!(supporter.len(), 2);
+    }
+
+    /// Review M2: a saved draft deck whose slot was turned on before it read
+    /// as limited stays on the Account page's list, so its slot can be
+    /// turned off; one with its slot off is hidden.
+    #[test]
+    fn the_deck_sync_list_keeps_an_enabled_saved_draft_deck() {
+        let (_dir, conn) = db("sync-draft-save-list");
+        for (mtgo_id, name, enabled) in [
+            ("111", "2026.12.06-Qevent-D-01", true),
+            ("222", "2026.12.06-Qevent-D-02", false),
+            ("333", "Qfreeform", false),
+        ] {
+            conn.execute(
+                "INSERT INTO decks (mtgo_id, name, format, created_at, updated_at, source,
+                     cloud_sync_enabled)
+                 VALUES (?1, ?2, 'CFREEFORM', ?3, ?3, 'file', ?4)",
+                params![mtgo_id, name, T, enabled],
+            )
+            .expect("deck");
+        }
+        let listed: Vec<String> = deck_sync_list(&conn, None)
+            .expect("list")
+            .into_iter()
+            .map(|row| row.client_id)
+            .collect();
+        assert_eq!(listed, ["111", "333"]);
     }
 
     #[test]
@@ -5999,6 +6605,1350 @@ mod tests {
         assert_eq!(input.snapshots[0].match_token.as_deref(), Some("q-m"));
     }
 
+    // ---- Drafts outside a league (draft sync spec section B) -----------------
+
+    const SWISS_EVENT: i64 = 19_990_050;
+    const DRAFT_START: i64 = T + 1_000;
+
+    /// A Swiss Draft of `Qlocal` with no `leagues` row: its draft `q-draft`
+    /// (log, finished, two picks) linked to tournament `SWISS_EVENT`, its
+    /// first round `q-round-1` (won) with a registered deck, and the run's
+    /// `limited:q-draft` deck when `deck` is `Some(enabled)`. The draft's id.
+    fn swiss_draft(conn: &Connection, deck: Option<bool>) -> i64 {
+        insert_manual(conn, "q-round-1");
+        conn.execute_batch(&format!(
+            "INSERT INTO tournaments (mtgo_event_id, account_id, name, format, started_at,
+                 name_synthesized)
+             VALUES ({SWISS_EVENT}, (SELECT id FROM accounts), 'FRA Swiss Draft', 'DFRAFRAFRA',
+                 {DRAFT_START}, 0);
+             UPDATE matches SET tournament_id = (SELECT id FROM tournaments),
+                 tournament_event_id = {SWISS_EVENT}, format = 'DFRAFRAFRA', match_type = NULL
+             WHERE token = 'q-round-1';
+             INSERT INTO drafts (draft_token, account_id, source, state, started_at, ended_at,
+                 tournament_id, tournament_name)
+             VALUES ('q-draft', (SELECT id FROM accounts), 'log', 'finished', {DRAFT_START},
+                 {DRAFT_START} + 1500000, (SELECT id FROM tournaments), 'FRA Swiss Draft');
+             INSERT INTO draft_picks (draft_id, ordinal, pack_number, pick_number,
+                 cards_available, reservations, picked_catalog_id, picked_at)
+             VALUES ((SELECT id FROM drafts), 1, 1, 1, '[5,6]', '[]', 5, {DRAFT_START} + 10),
+                 ((SELECT id FROM drafts), 2, 1, 2, '[7]', '[]', 7, {DRAFT_START} + 20);
+             INSERT INTO limited_deck_snapshots (match_id, source, cards, signature, captured_at)
+             SELECT id, 'imported', '[{{\"catalog_id\":5,\"quantity\":1,\"sideboard\":false}}]',
+                 'q-sig', {DRAFT_START} + 1600000 FROM matches WHERE token = 'q-round-1';"
+        ))
+        .expect("a Swiss Draft");
+        if let Some(enabled) = deck {
+            let deck_id = self::deck(conn, "limited:q-draft", enabled);
+            conn.execute(
+                "UPDATE decks SET format = 'Limited' WHERE id = ?1",
+                [deck_id],
+            )
+            .expect("limited");
+            version(conn, deck_id, "q-sig", DRAFT_START + 1_600_000);
+        }
+        conn.query_row("SELECT id FROM drafts", [], |row| row.get(0))
+            .expect("draft id")
+    }
+
+    fn draft_ids(conn: &Connection, tier: Tier) -> Vec<String> {
+        draft_candidates(conn, tier)
+            .expect("candidates")
+            .into_iter()
+            .map(|candidate| candidate.client_id)
+            .collect()
+    }
+
+    #[test]
+    fn a_swiss_draft_is_a_draft_candidate_on_supporter_only() {
+        let (_dir, conn) = db("sync-draft-candidate");
+        let draft_id = swiss_draft(&conn, Some(true));
+        let found = draft_candidates(&conn, Tier::Supporter).expect("candidates");
+        assert_eq!(found.len(), 1);
+        let candidate = &found[0];
+        assert_eq!(candidate.client_id, "draft_q-draft");
+        assert_eq!(candidate.row_id, draft_id);
+        assert!(candidate.owned);
+        assert!(!candidate.edited);
+        assert_eq!(candidate.started_at, DRAFT_START);
+        assert_eq!(candidate.changed_at, DRAFT_START + 1_500_000, "its end");
+        assert_eq!(candidate.platform, BundlePlatform::Mtgo);
+        assert!(!candidate.touch_key.is_empty());
+        assert!(draft_ids(&conn, Tier::Free).is_empty(), "Supporter only");
+        assert!(
+            !league_candidates(&conn, Tier::Supporter)
+                .expect("leagues")
+                .iter()
+                .any(|candidate| candidate.client_id == "draft_q-draft"),
+            "not a league candidate"
+        );
+    }
+
+    #[test]
+    fn a_league_draft_is_not_a_draft_candidate() {
+        let (_dir, conn) = db("sync-draft-candidate-league");
+        swiss_draft(&conn, Some(true));
+        let deck_id: i64 = conn
+            .query_row("SELECT id FROM decks", [], |row| row.get(0))
+            .expect("deck");
+        league(&conn, "q-l", deck_id);
+        conn.execute_batch("UPDATE drafts SET league_id = (SELECT id FROM leagues)")
+            .expect("a league draft");
+        assert!(draft_ids(&conn, Tier::Supporter).is_empty());
+    }
+
+    #[test]
+    fn an_imported_draft_is_not_a_draft_candidate() {
+        let (_dir, conn) = db("sync-draft-candidate-imported");
+        swiss_draft(&conn, Some(true));
+        conn.execute_batch("UPDATE drafts SET source = 'imported', imported_from = -5")
+            .expect("pulled");
+        assert!(draft_ids(&conn, Tier::Supporter).is_empty());
+    }
+
+    #[test]
+    fn a_draft_without_a_limited_deck_is_not_a_candidate() {
+        let (_dir, conn) = db("sync-draft-candidate-no-deck");
+        swiss_draft(&conn, None);
+        assert!(draft_ids(&conn, Tier::Supporter).is_empty(), "no deck");
+        let deck_id = deck(&conn, "limited:q-draft", false);
+        conn.execute(
+            "UPDATE decks SET format = 'Limited' WHERE id = ?1",
+            [deck_id],
+        )
+        .expect("limited");
+        assert!(
+            draft_ids(&conn, Tier::Supporter).is_empty(),
+            "a deck not enabled"
+        );
+        conn.execute("UPDATE decks SET cloud_sync_enabled = 1", [])
+            .expect("enable");
+        assert_eq!(draft_ids(&conn, Tier::Supporter), vec!["draft_q-draft"]);
+    }
+
+    #[test]
+    fn a_linked_draft_bundle_names_its_tournament() {
+        let (_dir, conn) = db("sync-draft-bundle-linked");
+        let draft_id = swiss_draft(&conn, Some(true));
+        let input = draft_bundle_input(&conn, draft_id)
+            .expect("input")
+            .expect("a draft");
+        assert_eq!(input.token, format!("tournament:{SWISS_EVENT}"));
+        assert_eq!(input.kind, "draft");
+        assert_eq!(input.name, "FRA Swiss Draft");
+        assert_eq!(input.format.as_deref(), Some("DFRAFRAFRA"));
+        assert_eq!(input.state, "active", "one round of a Swiss Draft");
+        assert!(!input.manual);
+        assert_eq!(input.notes, None);
+        assert_eq!(input.started_at_ms, DRAFT_START);
+        assert_eq!(input.removed_at_ms, None);
+        assert_eq!(input.edited_at_ms, None);
+        assert_eq!(input.user_state, None);
+        assert_eq!(
+            input.draft_run,
+            Some(DraftRun {
+                tournament: Some(TournamentRef {
+                    mtgo_event_id: SWISS_EVENT,
+                    name: Some("FRA Swiss Draft".to_string()),
+                }),
+            })
+        );
+        assert_eq!(input.drafts.len(), 1);
+        assert_eq!(input.drafts[0].draft_token, "q-draft");
+        let picks: Vec<i64> = input.drafts[0].picks.iter().map(|p| p.ordinal).collect();
+        assert_eq!(picks, vec![1, 2]);
+        assert_eq!(input.snapshots.len(), 1);
+        assert_eq!(input.snapshots[0].match_token.as_deref(), Some("q-round-1"));
+        assert_eq!(input.deck_mtgo_id.as_deref(), Some("limited:q-draft"));
+        assert_eq!(input.deck_version_signature.as_deref(), Some("q-sig"));
+        let bundle = sync_bundles::league::league_bundle(&input, None);
+        assert_eq!(
+            bundle["draft_run"]["tournament"]["mtgo_event_id"],
+            Value::from(SWISS_EVENT)
+        );
+    }
+
+    /// A name the log never gave (a stored or synthesized one) is not sent:
+    /// the receiver would read it as the log's.
+    #[test]
+    fn a_draft_bundle_sends_only_the_logs_event_name() {
+        let (_dir, conn) = db("sync-draft-bundle-log-name");
+        let draft_id = swiss_draft(&conn, Some(true));
+        conn.execute_batch("UPDATE drafts SET tournament_name = NULL")
+            .expect("no log name");
+        let input = draft_bundle_input(&conn, draft_id)
+            .expect("input")
+            .expect("a draft");
+        assert_eq!(
+            input.name, "FRA Swiss Draft",
+            "the run still reads its row's name"
+        );
+        assert_eq!(
+            input.draft_run,
+            Some(DraftRun {
+                tournament: Some(TournamentRef {
+                    mtgo_event_id: SWISS_EVENT,
+                    name: None,
+                }),
+            }),
+            "the tournament carries no name"
+        );
+    }
+
+    #[test]
+    fn an_unlinked_draft_bundle_has_no_tournament() {
+        let (_dir, conn) = db("sync-draft-bundle-unlinked");
+        let draft_id = swiss_draft(&conn, Some(true));
+        conn.execute_batch("UPDATE drafts SET tournament_id = NULL, tournament_name = NULL")
+            .expect("unlinked");
+        let input = draft_bundle_input(&conn, draft_id)
+            .expect("input")
+            .expect("a draft");
+        assert_eq!(input.token, "draft:q-draft");
+        assert_eq!(input.name, "Draft");
+        assert_eq!(input.format, None);
+        assert_eq!(input.state, "complete", "the draft is finished");
+        assert_eq!(input.draft_run, Some(DraftRun { tournament: None }));
+        assert_eq!(input.drafts[0].picks.len(), 2);
+        assert!(input.snapshots.is_empty(), "no run matches");
+        assert_eq!(input.deck_mtgo_id.as_deref(), Some("limited:q-draft"));
+
+        conn.execute_batch("UPDATE drafts SET state = 'picking'")
+            .expect("picking");
+        let input = draft_bundle_input(&conn, draft_id)
+            .expect("input")
+            .expect("a draft");
+        assert_eq!(input.state, "active");
+    }
+
+    #[test]
+    fn a_sent_draft_that_joins_a_league_is_sent_removed() {
+        let (_dir, conn) = db("sync-draft-removed");
+        let draft_id = swiss_draft(&conn, Some(true));
+        conn.execute(
+            "INSERT INTO synced_rows (type, client_id, hash, synced_at)
+             VALUES ('league', 'draft_q-draft', 'q-hash', 1)",
+            [],
+        )
+        .expect("sent");
+        let before = draft_candidates(&conn, Tier::Supporter).expect("candidates");
+        let deck_id: i64 = conn
+            .query_row("SELECT id FROM decks", [], |row| row.get(0))
+            .expect("deck");
+        league(&conn, "q-l", deck_id);
+        conn.execute_batch(
+            "UPDATE leagues SET kind = 'draft', started_at = 1800000005000;
+             UPDATE drafts SET league_id = (SELECT id FROM leagues)",
+        )
+        .expect("joins a league");
+        let after = draft_candidates(&conn, Tier::Supporter).expect("candidates");
+        assert_eq!(after.len(), 1, "sent once more for its removal");
+        assert_eq!(after[0].client_id, "draft_q-draft");
+        assert_ne!(after[0].touch_key, before[0].touch_key);
+        let input = draft_bundle_input(&conn, draft_id)
+            .expect("input")
+            .expect("a draft");
+        assert_eq!(input.removed_at_ms, Some(1_800_000_005_000));
+
+        // Never sent: no removal to send.
+        conn.execute("DELETE FROM synced_rows", []).expect("unsent");
+        assert!(draft_ids(&conn, Tier::Supporter).is_empty());
+    }
+
+    #[test]
+    fn linking_a_draft_changes_its_touch_key() {
+        let (_dir, conn) = db("sync-draft-touch-key");
+        swiss_draft(&conn, Some(true));
+        let key = |conn: &Connection| {
+            draft_candidates(conn, Tier::Supporter).expect("candidates")[0]
+                .touch_key
+                .clone()
+        };
+        let linked = key(&conn);
+        assert_eq!(key(&conn), linked, "stable");
+        conn.execute_batch("UPDATE drafts SET tournament_id = NULL, tournament_name = NULL")
+            .expect("unlinked");
+        let unlinked = key(&conn);
+        assert_ne!(unlinked, linked);
+        conn.execute_batch(
+            "UPDATE drafts SET tournament_id = (SELECT id FROM tournaments),
+                 tournament_name = 'Qrenamed Swiss Draft'",
+        )
+        .expect("relinked");
+        let renamed = key(&conn);
+        assert_ne!(renamed, linked);
+        assert_ne!(renamed, unlinked);
+        conn.execute_batch(
+            "INSERT INTO draft_picks (draft_id, ordinal, pack_number, pick_number,
+                 cards_available, reservations)
+             VALUES ((SELECT id FROM drafts), 3, 1, 3, '[8]', '[]')",
+        )
+        .expect("a pick");
+        let picked = key(&conn);
+        assert_ne!(picked, renamed, "a new pick");
+        conn.execute_batch(
+            "UPDATE draft_picks SET note = 'Qnote', note_updated_at = 1 WHERE ordinal = 1",
+        )
+        .expect("a note");
+        let noted = key(&conn);
+        assert_ne!(noted, picked, "a pick note edited in place");
+        conn.execute_batch("UPDATE draft_picks SET picked_catalog_id = 6 WHERE ordinal = 1")
+            .expect("a new pick card");
+        let changed = key(&conn);
+        assert_ne!(changed, noted, "a pick changed in place");
+        conn.execute_batch(
+            "UPDATE limited_deck_snapshots SET signature = 'q-sig-2'
+             WHERE match_id = (SELECT id FROM matches WHERE token = 'q-round-1')",
+        )
+        .expect("a new registered deck");
+        assert_ne!(key(&conn), changed, "a run match's registered deck");
+    }
+
+    // ---- Pulled draft runs (draft sync spec section C) -------------------------
+
+    const PULLED_EVENT: i64 = 19_990_060;
+    /// When a pulled draft ends; its first round starts ten minutes later.
+    const PULLED_END: i64 = T + 1_500_000;
+
+    /// A finished draft `token` as a draft run bundle carries it: no league,
+    /// two picks.
+    fn pulled_run_draft(token: &str) -> LegacyDraft {
+        let mut draft = limited::Draft {
+            token: token.to_string(),
+            league_event_id: None,
+            course_id: None,
+            draft_id: Some(77),
+            pod_token: None,
+            seat_index: Some(1),
+            seat_count: 8,
+            booster_catalog_id: None,
+            state: limited::DraftState::Finished,
+            pack_size: 14,
+            picks_expected: 42,
+            started_at_ms: Some(T),
+            ended_at_ms: Some(PULLED_END),
+            picks: Vec::new(),
+        };
+        for ordinal in [1, 2] {
+            draft.picks.push(limited::Pick {
+                ordinal,
+                pack_number: 1,
+                pick_number: ordinal,
+                pack_id: None,
+                direction: None,
+                cards_available: vec![5, 6],
+                picked_catalog_id: Some(5),
+                picked_card_id: None,
+                reservations: Vec::new(),
+                shown_at_ms: None,
+                deadline_at_ms: None,
+                picked_at_ms: Some(T + i64::from(ordinal)),
+            });
+        }
+        LegacyDraft {
+            legacy_id: pulled_legacy_id(token),
+            league_id: None,
+            draft,
+            notes: vec![(1, "Qfirst".to_string())],
+        }
+    }
+
+    /// The draft run bundle of draft `token` as `pulled_league` reads it:
+    /// linked to `tournament` (event id, name) or unlinked.
+    fn pulled_draft_run(token: &str, tournament: Option<(i64, Option<&str>)>) -> PulledLeague {
+        let client_id = draft_run_client_id(token);
+        let (run_token, name) = match tournament {
+            Some((event_id, name)) => (
+                format!("tournament:{event_id}"),
+                name.unwrap_or("Draft").to_string(),
+            ),
+            None => (format!("draft:{token}"), "Draft".to_string()),
+        };
+        PulledLeague {
+            league: ImportedLeague {
+                legacy_id: pulled_legacy_id(&client_id),
+                manual: false,
+                kind: "draft".to_string(),
+                set_code: None,
+                course_id: None,
+                token: run_token,
+                event_id: None,
+                name,
+                format: "DFRAFRAFRA".to_string(),
+                state: "active".to_string(),
+                started_at_ms: T,
+                joined_at_ms: None,
+                completed_at_ms: None,
+                dropped_at_ms: None,
+                created_at_ms: None,
+                deck: None,
+                notes: None,
+                matches: Vec::new(),
+            },
+            drafts: vec![pulled_run_draft(token)],
+            decks: Vec::new(),
+            player: PulledLeagueFields::default(),
+            draft_run: Some(DraftRun {
+                tournament: tournament.map(|(mtgo_event_id, name)| TournamentRef {
+                    mtgo_event_id,
+                    name: name.map(str::to_string),
+                }),
+            }),
+        }
+    }
+
+    fn pull_draft_run(conn: &mut Connection, token: &str, pulled: PulledLeague) {
+        let edit = SyncEdit::PulledLeague {
+            client_id: draft_run_client_id(token),
+            pulled: Box::new(pulled),
+            hash: "h-draft-run".to_string(),
+            carry: "{}".to_string(),
+            timezone: chrono_tz::UTC,
+            now_ms: T,
+        };
+        edit_sync(conn, &edit).expect("pulled draft run");
+    }
+
+    /// The league sync the tracker runs after a pull (every owner).
+    fn refold(conn: &mut Connection) {
+        crate::league_sync::sync_all(conn, chrono_tz::UTC, PULLED_END + 86_400_000)
+            .expect("league sync");
+    }
+
+    fn every_owner(conn: &Connection) -> RunFilter {
+        let mut owners = vec![LeagueOwner::Nobody];
+        let mut stmt = conn.prepare("SELECT id FROM accounts").expect("accounts");
+        let ids = stmt.query_map([], |row| row.get::<_, i64>(0)).expect("ids");
+        for id in ids {
+            owners.push(LeagueOwner::Account(id.expect("id")));
+        }
+        RunFilter {
+            owners,
+            ..RunFilter::default()
+        }
+    }
+
+    fn tournament_runs_here(conn: &Connection) -> Vec<crate::leagues::LimitedRun> {
+        stored_tournament_drafts(conn, &every_owner(conn)).expect("tournament drafts")
+    }
+
+    fn leagues_rows(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM leagues", [], |row| row.get(0))
+            .expect("leagues")
+    }
+
+    fn synced_event(conn: &Connection, token: &str) -> Option<i64> {
+        conn.query_row(
+            "SELECT synced_tournament_event_id FROM drafts WHERE draft_token = ?1",
+            [token],
+            |row| row.get(0),
+        )
+        .expect("draft")
+    }
+
+    /// The `limited:<token>` deck as its deck bundle pulled it (before the
+    /// league and the matches), under `account_id`, with the version of the
+    /// registered deck `cards` captured at `captured_at` by `match_token`.
+    fn pulled_run_deck(
+        conn: &Connection,
+        token: &str,
+        account_id: i64,
+        match_token: &str,
+        cards: &[limited::RegisteredCard],
+        captured_at: i64,
+    ) -> String {
+        let deck_id = deck(conn, &format!("limited:{token}"), true);
+        conn.execute(
+            "UPDATE decks SET format = 'Limited', account_id = ?2 WHERE id = ?1",
+            params![deck_id, account_id],
+        )
+        .expect("limited deck");
+        let signature =
+            crate::limited::registered(match_token, captured_at, cards.to_vec()).signature;
+        version(conn, deck_id, &signature, captured_at);
+        signature
+    }
+
+    /// A pulled round of the draft run's tournament, played with the run's
+    /// deck version `signature`.
+    fn pulled_round(token: &str, event_id: i64, deck_key: &str, signature: &str) -> PulledMatch {
+        let mut round = pulled_match(token, "complete");
+        round.imported.mtgo_match_id = Some(event_id + 1);
+        round.imported.format = Some("DFRAFRAFRA".to_string());
+        round.imported.match_type = None;
+        round.imported.tournament_event_id = Some(event_id);
+        round.imported.started_at_ms = PULLED_END + 600_000;
+        round.imported.ended_at_ms = Some(PULLED_END + 1_800_000);
+        round.deck = Some((deck_key.to_string(), signature.to_string()));
+        round
+    }
+
+    #[test]
+    fn a_pulled_swiss_draft_shows_before_its_matches() {
+        let (_dir, mut conn) = db("sync-pulled-swiss-draft");
+        let account_id = account(&conn, "Qlocal");
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+        );
+        let (source, owner): (String, Option<i64>) = conn
+            .query_row(
+                "SELECT source, account_id FROM drafts WHERE draft_token = 'q-draft'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the pulled draft");
+        assert_eq!(source, "imported");
+        assert_eq!(owner, Some(account_id));
+        assert_eq!(synced_event(&conn, "q-draft"), Some(PULLED_EVENT));
+        let tournament: (String, i64, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT name, name_synthesized, account_id, started_at FROM tournaments
+                 WHERE mtgo_event_id = ?1",
+                [PULLED_EVENT],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("its tournament row");
+        assert_eq!(
+            tournament,
+            ("FRA Swiss Draft".to_string(), 0, None, PULLED_END),
+            "the bundle's name, no account, the draft's end"
+        );
+        let row = synced_rows(&conn, SyncType::League).expect("rows")["draft_q-draft"].clone();
+        assert_eq!(
+            row.hash.as_deref(),
+            Some("h-draft-run"),
+            "the pull is recorded"
+        );
+
+        refold(&mut conn);
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!(run.run.key, format!("tournament:{PULLED_EVENT}"));
+        assert_eq!(run.run.name, "FRA Swiss Draft");
+        assert!(run.matches.is_empty(), "0-0: no match yet");
+        let draft = run.draft.as_ref().expect("its draft");
+        assert_eq!(draft.token, "q-draft");
+        assert_eq!(draft.picks.len(), 2);
+        assert_eq!(leagues_rows(&conn), 0, "no leagues row");
+        let unlinked = crate::leagues::stored_limited_runs(&conn, &every_owner(&conn))
+            .expect("limited runs")
+            .unlinked_drafts;
+        assert!(unlinked.is_empty(), "not an unlinked draft");
+    }
+
+    /// Review M3: a tournament row a pulled draft run makes takes the
+    /// bundle's format, named or synthesized; a held row without one is
+    /// filled, one with its own keeps it.
+    #[test]
+    fn a_pulled_draft_runs_tournament_takes_the_bundles_format() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-format");
+        account(&conn, "Qlocal");
+        let format_of = |conn: &Connection, event_id: i64| -> Option<String> {
+            conn.query_row(
+                "SELECT format FROM tournaments WHERE mtgo_event_id = ?1",
+                [event_id],
+                |row| row.get(0),
+            )
+            .expect("tournament")
+        };
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+        );
+        assert_eq!(
+            format_of(&conn, PULLED_EVENT).as_deref(),
+            Some("DFRAFRAFRA")
+        );
+
+        pull_draft_run(
+            &mut conn,
+            "q-other",
+            pulled_draft_run("q-other", Some((PULLED_EVENT + 1, None))),
+        );
+        assert_eq!(
+            format_of(&conn, PULLED_EVENT + 1).as_deref(),
+            Some("DFRAFRAFRA"),
+            "a synthesized row too"
+        );
+
+        conn.execute_batch(&format!(
+            "INSERT INTO tournaments (mtgo_event_id, name, format, started_at, name_synthesized)
+             VALUES ({held}, 'Qheld', NULL, 1, 0), ({own}, 'Qown', 'CMODERN', 1, 0);",
+            held = PULLED_EVENT + 2,
+            own = PULLED_EVENT + 3,
+        ))
+        .expect("held rows");
+        for (token, event_id) in [("q-held", PULLED_EVENT + 2), ("q-own", PULLED_EVENT + 3)] {
+            pull_draft_run(
+                &mut conn,
+                token,
+                pulled_draft_run(token, Some((event_id, Some("FRA Swiss Draft")))),
+            );
+        }
+        assert_eq!(
+            format_of(&conn, PULLED_EVENT + 2).as_deref(),
+            Some("DFRAFRAFRA"),
+            "filled"
+        );
+        assert_eq!(
+            format_of(&conn, PULLED_EVENT + 3).as_deref(),
+            Some("CMODERN"),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_refold_keeps_a_pulled_link_and_its_name() {
+        let (_dir, mut conn) = db("sync-pulled-link-refold");
+        let account_id = account(&conn, "Qlocal");
+        // A synthesized row of the event: the bundle's name replaces it.
+        conn.execute(
+            "INSERT INTO tournaments (mtgo_event_id, account_id, name, format, started_at,
+                 name_synthesized)
+             VALUES (?1, ?2, 'Qsynthesized', 'DFRAFRAFRA', ?3, 1)",
+            params![PULLED_EVENT, account_id, PULLED_END],
+        )
+        .expect("synthesized");
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+        );
+        for pass in 0..2 {
+            refold(&mut conn);
+            let runs = tournament_runs_here(&conn);
+            assert_eq!(runs.len(), 1, "pass {pass}");
+            assert_eq!(runs[0].run.key, format!("tournament:{PULLED_EVENT}"));
+            assert_eq!(runs[0].run.name, "FRA Swiss Draft", "pass {pass}");
+        }
+        let tournaments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tournaments", [], |row| row.get(0))
+            .expect("tournaments");
+        assert_eq!(tournaments, 1);
+
+        // An existing row with a name of its own keeps it.
+        conn.execute(
+            "UPDATE tournaments SET name = 'Qown name', name_synthesized = 0",
+            [],
+        )
+        .expect("named");
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+        );
+        refold(&mut conn);
+        let kept: String = conn
+            .query_row("SELECT name FROM tournaments", [], |row| row.get(0))
+            .expect("tournament");
+        assert_eq!(kept, "Qown name", "the row keeps its own name");
+        assert_eq!(
+            tournament_runs_here(&conn)[0].run.name,
+            "FRA Swiss Draft",
+            "the run reads the sender's log name, as it would this log's"
+        );
+    }
+
+    #[test]
+    fn pulled_matches_join_the_pulled_draft_run() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-matches");
+        let account_id = account(&conn, "Qlocal");
+        let cards = vec![limited::RegisteredCard {
+            catalog_id: 5,
+            quantity: 1,
+            sideboard: false,
+        }];
+        let captured_at = PULLED_END + 300_000;
+        // Pull order: the deck, the league, then the matches.
+        let signature = pulled_run_deck(
+            &conn,
+            "q-draft",
+            account_id,
+            "q-round-1",
+            &cards,
+            captured_at,
+        );
+        let mut pulled = pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft"))));
+        let snapshot = LegacyLimitedDeck {
+            league_id: None,
+            match_token: "q-round-1".to_string(),
+            mtgo_match_id: None,
+            cards: cards.clone(),
+            captured_at_ms: captured_at,
+        };
+        pulled.decks.push(snapshot.clone());
+        pull_draft_run(&mut conn, "q-draft", pulled);
+        pull_match(
+            &mut conn,
+            pulled_round("q-round-1", PULLED_EVENT, "limited:q-draft", &signature),
+        );
+        edit_sync(
+            &mut conn,
+            &SyncEdit::PulledSnapshots {
+                decks: vec![snapshot],
+                now_ms: T,
+            },
+        )
+        .expect("snapshots");
+        let snapshots: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM limited_deck_snapshots s JOIN matches m ON m.id = s.match_id
+                 WHERE m.token = 'q-round-1' AND s.source = 'imported'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("snapshots");
+        assert_eq!(snapshots, 1, "placed by its match, with no run");
+
+        refold(&mut conn);
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        assert_eq!(run.run.key, format!("tournament:{PULLED_EVENT}"));
+        assert_eq!(run.run.match_tokens, vec!["q-round-1".to_string()]);
+        assert_eq!(run.matches.len(), 1, "1-0");
+        assert_eq!(run.registered.len(), 1, "its registered deck");
+        assert_eq!(
+            deck_signature(&conn, "q-round-1").as_deref(),
+            Some(signature.as_str()),
+            "the pulled match keeps its deck version"
+        );
+        let versions: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM deck_versions v JOIN decks d ON d.id = v.deck_id
+                 WHERE d.mtgo_id = 'limited:q-draft'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("versions");
+        assert_eq!(versions, 1, "the linker adds no second version");
+        let adopted: Option<i64> = conn
+            .query_row(
+                "SELECT account_id FROM tournaments WHERE mtgo_event_id = ?1",
+                [PULLED_EVENT],
+                |row| row.get(0),
+            )
+            .expect("tournament");
+        assert_eq!(adopted, Some(account_id), "the matches adopt the row");
+        refold(&mut conn);
+        assert_eq!(
+            tournament_runs_here(&conn),
+            runs,
+            "a refold changes nothing"
+        );
+    }
+
+    /// Review I3: a run pulled from another device never gets a `limited:`
+    /// deck made here (it would be a second owner of the client id, pushed
+    /// back). Its draft run and match arrive before the deck: the run shows
+    /// with no deck; the pulled deck, once here, is linked.
+    #[test]
+    fn a_pulled_run_waits_for_its_pulled_deck() {
+        let (_dir, mut conn) = db("sync-pulled-run-no-deck");
+        let account_id = account(&conn, "Qlocal");
+        let cards = vec![limited::RegisteredCard {
+            catalog_id: 5,
+            quantity: 1,
+            sideboard: false,
+        }];
+        let captured_at = PULLED_END + 300_000;
+        let mut pulled = pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft"))));
+        let snapshot = LegacyLimitedDeck {
+            league_id: None,
+            match_token: "q-round-1".to_string(),
+            mtgo_match_id: None,
+            cards: cards.clone(),
+            captured_at_ms: captured_at,
+        };
+        pulled.decks.push(snapshot.clone());
+        pull_draft_run(&mut conn, "q-draft", pulled);
+        let mut round = pulled_round("q-round-1", PULLED_EVENT, "limited:q-draft", "QsigNone");
+        round.deck = None;
+        pull_match(&mut conn, round);
+        edit_sync(
+            &mut conn,
+            &SyncEdit::PulledSnapshots {
+                decks: vec![snapshot],
+                now_ms: T,
+            },
+        )
+        .expect("snapshots");
+        refold(&mut conn);
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].registered.len(), 1, "its registered deck");
+        let decks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM decks WHERE mtgo_id LIKE 'limited:%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("decks");
+        assert_eq!(decks, 0, "no deck made for a pulled run");
+        assert_eq!(deck_signature(&conn, "q-round-1"), None);
+
+        let signature = pulled_run_deck(
+            &conn,
+            "q-draft",
+            account_id,
+            "q-round-1",
+            &cards,
+            captured_at,
+        );
+        refold(&mut conn);
+        assert_eq!(
+            deck_signature(&conn, "q-round-1").as_deref(),
+            Some(signature.as_str()),
+            "the pulled deck is linked once here"
+        );
+    }
+
+    /// Review I3, a league run: the pulled league draft and its match, with
+    /// its registered deck, and no deck yet: none is made here.
+    #[test]
+    fn a_pulled_league_run_gets_no_deck_made_here() {
+        let (_dir, mut conn) = db("sync-pulled-league-run-no-deck");
+        account(&conn, "Qlocal");
+        let mut league = pulled_league("q-run", "draft", false);
+        league.league.deck = None;
+        league.league.format = "DFRAFRAFRA".to_string();
+        let legacy_id = league.league.legacy_id;
+        let mut draft = pulled_run_draft("q-draft");
+        draft.league_id = Some(legacy_id);
+        league.drafts = vec![draft];
+        let snapshot = LegacyLimitedDeck {
+            league_id: Some(legacy_id),
+            match_token: "q-round-1".to_string(),
+            mtgo_match_id: None,
+            cards: vec![limited::RegisteredCard {
+                catalog_id: 5,
+                quantity: 1,
+                sideboard: false,
+            }],
+            captured_at_ms: PULLED_END + 300_000,
+        };
+        league.decks.push(snapshot.clone());
+        pull_league(&mut conn, league);
+        let mut round = pulled_round("q-round-1", PULLED_EVENT, "limited:q-draft", "QsigNone");
+        round.deck = None;
+        round.imported.tournament_event_id = None;
+        round.league_client_id = Some(league_client_id("q-run", T));
+        pull_match(&mut conn, round);
+        edit_sync(
+            &mut conn,
+            &SyncEdit::PulledSnapshots {
+                decks: vec![snapshot],
+                now_ms: T,
+            },
+        )
+        .expect("snapshots");
+        refold(&mut conn);
+        let in_run: Option<i64> = conn
+            .query_row(
+                "SELECT league_id FROM matches WHERE token = 'q-round-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("match");
+        assert!(in_run.is_some(), "the match is in the pulled run");
+        let decks: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM decks WHERE mtgo_id LIKE 'limited:%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("decks");
+        assert_eq!(decks, 0, "no deck made for a pulled run");
+    }
+
+    /// A fresh device: no account when the deck and the draft run arrive, so
+    /// the draft has none; its matches bring the account, and the league
+    /// sync gives the draft the account of the matches on its run deck.
+    #[test]
+    fn a_pulled_draft_run_takes_the_account_of_its_matches() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-account");
+        let cards = vec![limited::RegisteredCard {
+            catalog_id: 5,
+            quantity: 1,
+            sideboard: false,
+        }];
+        let captured_at = PULLED_END + 300_000;
+        let signature =
+            crate::limited::registered("q-round-1", captured_at, cards.clone()).signature;
+        let deck_id = deck(&conn, "limited:q-draft", true);
+        conn.execute(
+            "UPDATE decks SET format = 'Limited' WHERE id = ?1",
+            [deck_id],
+        )
+        .expect("limited deck, no account");
+        version(&conn, deck_id, &signature, captured_at);
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+        );
+        let owner = |conn: &Connection| -> Option<i64> {
+            conn.query_row(
+                "SELECT account_id FROM drafts WHERE draft_token = 'q-draft'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("draft")
+        };
+        assert_eq!(owner(&conn), None, "no account yet");
+        pull_match(
+            &mut conn,
+            pulled_round("q-round-1", PULLED_EVENT, "limited:q-draft", &signature),
+        );
+        refold(&mut conn);
+        let account_id: i64 = conn
+            .query_row(
+                "SELECT id FROM accounts WHERE username = 'Qlocal'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the match's account");
+        assert_eq!(owner(&conn), Some(account_id));
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.key, format!("tournament:{PULLED_EVENT}"));
+        assert_eq!(runs[0].matches.len(), 1);
+        let deck_owner: Option<i64> = conn
+            .query_row(
+                "SELECT account_id FROM decks WHERE id = ?1",
+                [deck_id],
+                |row| row.get(0),
+            )
+            .expect("deck");
+        assert_eq!(deck_owner, Some(account_id), "the run deck is adopted");
+    }
+
+    /// A lost round of the pulled draft run's tournament.
+    fn lost_round(event_id: i64) -> PulledMatch {
+        let mut round = pulled_round("q-round-1", event_id, "limited:q-draft", "QsigNone");
+        round.deck = None;
+        round.imported.outcome = "loss".to_string();
+        round.imported.games = vec![
+            crate::test_support::imported_game(1, Some(7), "loss"),
+            crate::test_support::imported_game(2, Some(8), "loss"),
+        ];
+        round
+    }
+
+    fn draft_tournament_name(conn: &Connection) -> Option<String> {
+        conn.query_row(
+            "SELECT tournament_name FROM drafts WHERE draft_token = 'q-draft'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("draft")
+    }
+
+    /// The sender's log named an elimination event: the receiver reads the
+    /// run by that name, so its one loss completes it.
+    #[test]
+    fn a_pulled_elimination_draft_completes_on_its_loss() {
+        let (_dir, mut conn) = db("sync-pulled-elimination-draft");
+        account(&conn, "Qlocal");
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run(
+                "q-draft",
+                Some((PULLED_EVENT, Some("Qcube Draft Challenge"))),
+            ),
+        );
+        pull_match(&mut conn, lost_round(PULLED_EVENT));
+        refold(&mut conn);
+        assert_eq!(
+            draft_tournament_name(&conn).as_deref(),
+            Some("Qcube Draft Challenge"),
+            "the sent name stands in for the log's"
+        );
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].run.name, "Qcube Draft Challenge");
+        assert_eq!(runs[0].run.state, leagues::RunState::Complete);
+        assert!(runs[0].run.completed_at.is_some(), "its loss ends it");
+        refold(&mut conn);
+        assert_eq!(tournament_runs_here(&conn), runs, "a refold keeps it");
+    }
+
+    /// A bundle with no name (the sender's log never named the event) keeps
+    /// the Swiss rule: one loss leaves the run open.
+    #[test]
+    fn a_pulled_draft_run_without_a_name_keeps_the_swiss_rule() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-nameless");
+        account(&conn, "Qlocal");
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, None))),
+        );
+        let synthesized: i64 = conn
+            .query_row(
+                "SELECT name_synthesized FROM tournaments WHERE mtgo_event_id = ?1",
+                [PULLED_EVENT],
+                |row| row.get(0),
+            )
+            .expect("tournament");
+        assert_eq!(synthesized, 1, "a synthesized row");
+        pull_match(&mut conn, lost_round(PULLED_EVENT));
+        refold(&mut conn);
+        assert_eq!(draft_tournament_name(&conn), None);
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 1);
+        assert_ne!(runs[0].run.state, leagues::RunState::Complete);
+        assert_eq!(runs[0].run.completed_at, None);
+    }
+
+    /// The league sync gave a pulled draft another account (its matches'):
+    /// pulling the draft run again keeps it, so the link is not remade.
+    #[test]
+    fn a_re_pull_keeps_a_pulled_drafts_adopted_account() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-repull-account");
+        let first = account(&conn, "Qfirst");
+        let second = account(&conn, "Qsecond");
+        let deck_id = deck(&conn, "limited:q-draft", true);
+        conn.execute(
+            "UPDATE decks SET format = 'Limited', account_id = ?2 WHERE id = ?1",
+            params![deck_id, first],
+        )
+        .expect("deck under the first account");
+        let pulled = || pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft"))));
+        pull_draft_run(&mut conn, "q-draft", pulled());
+        let owner = |conn: &Connection| -> Option<i64> {
+            conn.query_row(
+                "SELECT account_id FROM drafts WHERE draft_token = 'q-draft'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("draft")
+        };
+        assert_eq!(owner(&conn), Some(first), "the deck's account");
+        conn.execute("UPDATE drafts SET account_id = ?1", [second])
+            .expect("adopted by its matches");
+        refold(&mut conn);
+        let before = tournament_runs_here(&conn);
+        assert_eq!(before.len(), 1);
+        pull_draft_run(&mut conn, "q-draft", pulled());
+        assert_eq!(owner(&conn), Some(second), "the re-pull keeps it");
+        let linked: Option<i64> = conn
+            .query_row(
+                "SELECT tournament_id FROM drafts WHERE draft_token = 'q-draft'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("draft");
+        assert!(linked.is_some(), "the link stays");
+    }
+
+    #[test]
+    fn a_removed_draft_run_clears_the_link() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-removed");
+        account(&conn, "Qlocal");
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+        );
+        refold(&mut conn);
+        assert_eq!(tournament_runs_here(&conn).len(), 1);
+
+        let mut removed =
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft"))));
+        removed.player.removed_at_ms = Some(T + 5);
+        pull_draft_run(&mut conn, "q-draft", removed);
+        assert_eq!(synced_event(&conn, "q-draft"), None);
+        let name: Option<String> = conn
+            .query_row(
+                "SELECT synced_tournament_name FROM drafts WHERE draft_token = 'q-draft'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("draft");
+        assert_eq!(name, None, "the sent name goes with the link");
+        refold(&mut conn);
+        assert!(tournament_runs_here(&conn).is_empty(), "the link is gone");
+        let tournament_id: Option<i64> = conn
+            .query_row(
+                "SELECT tournament_id FROM drafts WHERE draft_token = 'q-draft'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("draft");
+        assert_eq!(tournament_id, None);
+    }
+
+    /// The draft run of `q-draft` pulled before, then A's draft joined
+    /// league `q-run`: A sends the league's bundle (holding the draft) and
+    /// the draft run's removal (still carrying the draft), in either order.
+    fn draft_joins_a_league(league_first: bool) {
+        let (_dir, mut conn) = db(&format!("sync-draft-joins-league-{league_first}"));
+        account(&conn, "Qlocal");
+        let linked = || pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft"))));
+        pull_draft_run(&mut conn, "q-draft", linked());
+        refold(&mut conn);
+        assert_eq!(tournament_runs_here(&conn).len(), 1);
+
+        let mut league = pulled_league("q-run", "draft", false);
+        league.league.deck = None;
+        let legacy_id = league.league.legacy_id;
+        let mut draft = pulled_run_draft("q-draft");
+        draft.league_id = Some(legacy_id);
+        league.drafts = vec![draft];
+        let mut removal = linked();
+        removal.player.removed_at_ms = Some(T + 5);
+        if league_first {
+            pull_league(&mut conn, league);
+            pull_draft_run(&mut conn, "q-draft", removal);
+        } else {
+            pull_draft_run(&mut conn, "q-draft", removal);
+            pull_league(&mut conn, league);
+        }
+        refold(&mut conn);
+
+        let held: (Option<i64>, Option<String>, Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT d.imported_league_from, l.sync_client_id, d.tournament_id,
+                     d.synced_tournament_event_id
+                 FROM drafts d LEFT JOIN leagues l ON l.id = d.league_id
+                 WHERE d.draft_token = 'q-draft'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("the draft");
+        assert_eq!(
+            held,
+            (
+                Some(legacy_id),
+                Some(league_client_id("q-run", T)),
+                None,
+                None
+            ),
+            "league first: {league_first}"
+        );
+        assert!(tournament_runs_here(&conn).is_empty(), "no tournament run");
+    }
+
+    /// Draft sync spec, testing: a draft that joins a league on A ends up
+    /// in the league on B, whichever bundle B pulls first (review I2).
+    #[test]
+    fn a_draft_that_joins_a_league_ends_in_the_league_league_bundle_first() {
+        draft_joins_a_league(true);
+    }
+
+    #[test]
+    fn a_draft_that_joins_a_league_ends_in_the_league_removal_first() {
+        draft_joins_a_league(false);
+    }
+
+    /// Review I1: a 1.4 device knows no `draft_run` key, so it pulled a
+    /// draft run as an ordinary league (a `leagues` row under `draft_...`,
+    /// the draft attached to it, a match linked to it by hand). The 1.5
+    /// fold raise removes the row, frees the draft and the match, and
+    /// forgets the pull, so the next pull brings it in as a draft run.
+    #[test]
+    fn a_draft_run_pulled_as_a_league_by_1_4_is_repaired() {
+        let (_dir, mut conn) = db("sync-draft-run-pulled-by-1-4");
+        account(&conn, "Qlocal");
+        let client_id = draft_run_client_id("q-draft");
+        let mut as_1_4 = pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft"))));
+        as_1_4.draft_run = None;
+        as_1_4.drafts[0].league_id = Some(as_1_4.league.legacy_id);
+        pull_league_as(&mut conn, &client_id, as_1_4);
+        pull_match(&mut conn, lost_round(PULLED_EVENT));
+        let stray: i64 = conn
+            .query_row(
+                "SELECT id FROM leagues WHERE sync_client_id = ?1",
+                [&client_id],
+                |row| row.get(0),
+            )
+            .expect("the stray league row");
+        conn.execute(
+            "UPDATE matches SET league_id = ?1, league_linked = 1 WHERE token = 'q-round-1'",
+            [stray],
+        )
+        .expect("a member");
+        let imported_league_from: Option<i64> = conn
+            .query_row(
+                "SELECT imported_league_from FROM drafts WHERE draft_token = 'q-draft'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("draft");
+        assert!(imported_league_from.is_some(), "attached to the stray row");
+
+        refold(&mut conn);
+        conn.execute(
+            "UPDATE derivations SET version = ?1 WHERE name = ?2",
+            params![
+                leagues::FOLD_VERSION - 1,
+                crate::league_sync::LEAGUE_FOLD_DERIVATION
+            ],
+        )
+        .expect("a 1.4 fold");
+        refold(&mut conn);
+        assert_eq!(leagues_rows(&conn), 0, "the stray row is gone");
+        let freed: (Option<i64>, Option<i64>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT d.imported_league_from, d.league_id, m.league_id, m.league_linked
+                 FROM drafts d, matches m
+                 WHERE d.draft_token = 'q-draft' AND m.token = 'q-round-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("draft and match");
+        assert_eq!(freed, (None, None, None, 0));
+        let row = synced_rows(&conn, SyncType::League).expect("rows")[&client_id].clone();
+        assert_eq!(row.hash, None, "pulled again");
+
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+        );
+        refold(&mut conn);
+        assert_eq!(leagues_rows(&conn), 0);
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 1, "a draft run");
+        assert_eq!(runs[0].run.key, format!("tournament:{PULLED_EVENT}"));
+        assert_eq!(
+            runs[0].draft.as_ref().map(|draft| draft.token.as_str()),
+            Some("q-draft")
+        );
+
+        // Once repaired, a later fold leaves things as they are.
+        let before = conn.total_changes();
+        refold(&mut conn);
+        assert_eq!(conn.total_changes(), before);
+    }
+
+    #[test]
+    fn an_unlinked_draft_run_shows_as_a_draft() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-unlinked");
+        account(&conn, "Qlocal");
+        pull_draft_run(&mut conn, "q-draft", pulled_draft_run("q-draft", None));
+        assert_eq!(synced_event(&conn, "q-draft"), None);
+        let tournaments: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tournaments", [], |row| row.get(0))
+            .expect("tournaments");
+        assert_eq!(tournaments, 0);
+        refold(&mut conn);
+        assert!(tournament_runs_here(&conn).is_empty());
+        let limited =
+            crate::leagues::stored_limited_runs(&conn, &every_owner(&conn)).expect("limited runs");
+        assert!(limited.runs.is_empty());
+        let tokens: Vec<&str> = limited
+            .unlinked_drafts
+            .iter()
+            .map(|draft| draft.token.as_str())
+            .collect();
+        assert_eq!(tokens, vec!["q-draft"], "shown as `draft:q-draft`");
+        assert_eq!(limited.unlinked_drafts[0].picks.len(), 2);
+        assert_eq!(leagues_rows(&conn), 0);
+    }
+
+    #[test]
+    fn a_device_that_played_the_draft_keeps_its_own_link() {
+        let (_dir, mut conn) = db("sync-draft-run-echo");
+        swiss_draft(&conn, Some(true));
+        let read = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.source || '|' || coalesce(d.tournament_id, -1) || '|' ||
+                         coalesce(d.tournament_name, '') || '|' ||
+                         coalesce(d.synced_tournament_event_id, -1) || '|' ||
+                         coalesce(d.account_id, -1)
+                     FROM drafts d
+                     UNION ALL
+                     SELECT t.mtgo_event_id || '|' || t.name || '|' || t.name_synthesized
+                         || '|' || coalesce(t.account_id, -1)
+                     FROM tournaments t",
+                )
+                .expect("read");
+            stmt.query_map([], |row| row.get(0))
+                .expect("rows")
+                .map(|row| row.expect("row"))
+                .collect()
+        };
+        let before = read(&conn);
+        let picks_before: i64 = conn
+            .query_row("SELECT COUNT(*) FROM draft_picks", [], |row| row.get(0))
+            .expect("picks");
+        // Its own bundle comes back from the server, linked to another
+        // event and named otherwise.
+        pull_draft_run(
+            &mut conn,
+            "q-draft",
+            pulled_draft_run("q-draft", Some((PULLED_EVENT, Some("Qother Swiss Draft")))),
+        );
+        assert_eq!(read(&conn), before, "unchanged, still `log`");
+        let picks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM draft_picks", [], |row| row.get(0))
+            .expect("picks");
+        assert_eq!(picks, picks_before);
+        let notes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM draft_picks WHERE note IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("notes");
+        assert_eq!(notes, 0, "its own notes stay as they are");
+        assert_eq!(draft_ids(&conn, Tier::Supporter), vec!["draft_q-draft"]);
+    }
+
+    #[test]
+    fn two_accounts_in_one_event_are_two_runs() {
+        let (_dir, mut conn) = db("sync-pulled-draft-run-two-accounts");
+        let first = account(&conn, "Qfirst");
+        let second = account(&conn, "Qsecond");
+        let cards = vec![limited::RegisteredCard {
+            catalog_id: 5,
+            quantity: 1,
+            sideboard: false,
+        }];
+        // Each draft's deck is filed under its account.
+        pulled_run_deck(&conn, "q-draft-a", first, "q-a-1", &cards, PULLED_END);
+        pulled_run_deck(&conn, "q-draft-b", second, "q-b-1", &cards, PULLED_END);
+        for token in ["q-draft-a", "q-draft-b"] {
+            pull_draft_run(
+                &mut conn,
+                token,
+                pulled_draft_run(token, Some((PULLED_EVENT, Some("FRA Swiss Draft")))),
+            );
+        }
+        refold(&mut conn);
+        let mut found: Vec<(String, Option<i64>)> = conn
+            .prepare(
+                "SELECT d.draft_token, d.account_id FROM drafts d
+                 JOIN tournaments t ON t.id = d.tournament_id
+                 WHERE t.mtgo_event_id = ?1",
+            )
+            .expect("drafts")
+            .query_map([PULLED_EVENT], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .map(|row| row.expect("row"))
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                ("q-draft-a".to_string(), Some(first)),
+                ("q-draft-b".to_string(), Some(second)),
+            ]
+        );
+        let runs = tournament_runs_here(&conn);
+        assert_eq!(runs.len(), 2, "two runs");
+        for run in &runs {
+            assert_eq!(run.run.key, format!("tournament:{PULLED_EVENT}"));
+        }
+    }
+
     // ---- Pulled rows ----------------------------------------------------------
 
     fn pulled_match(token: &str, state: &str) -> PulledMatch {
@@ -6336,6 +8286,7 @@ mod tests {
             drafts: Vec::new(),
             decks: Vec::new(),
             player: PulledLeagueFields::default(),
+            draft_run: None,
         }
     }
 
@@ -6402,7 +8353,7 @@ mod tests {
             notes: vec![(1, "Qfirst".to_string())],
         });
         let snapshot = LegacyLimitedDeck {
-            league_id: legacy_id,
+            league_id: Some(legacy_id),
             match_token: "q-later-match".to_string(),
             mtgo_match_id: None,
             cards: vec![limited::RegisteredCard {
@@ -6490,6 +8441,52 @@ mod tests {
             )
             .expect("linked");
         assert_eq!(still, 1);
+    }
+
+    /// Found by the two-device test (DS7): a league draft pulled before
+    /// its matches (no account here yet) stays in its run once the matches
+    /// bring the account. It is a league's draft, never taken for a pulled
+    /// draft run and moved to the account away from its account-less run.
+    #[test]
+    fn a_pulled_league_draft_stays_in_its_run_when_its_matches_bring_the_account() {
+        let (_dir, mut conn) = db("sync-pulled-league-draft-account");
+        let deck_id = deck(&conn, "limited:q-draft", true);
+        conn.execute(
+            "UPDATE decks SET format = 'Limited' WHERE id = ?1",
+            [deck_id],
+        )
+        .expect("limited deck, no account");
+        version(&conn, deck_id, "QsigDraft", T);
+        let mut pulled = pulled_league("q-run", "draft", false);
+        pulled.league.format = "DFRAFRAFRA".to_string();
+        pulled.league.deck = Some(LeagueDeck {
+            deck_mtgo_id: "limited:q-draft".to_string(),
+            signature: "QsigDraft".to_string(),
+        });
+        let mut draft = pulled_run_draft("q-draft");
+        draft.league_id = Some(pulled.league.legacy_id);
+        pulled.drafts.push(draft);
+        pull_league(&mut conn, pulled);
+        let mut later = pulled_match("q-later-match", "complete");
+        later.imported.format = Some("DFRAFRAFRA".to_string());
+        later.league_client_id = Some(league_client_id("q-run", T));
+        later.deck = Some(("limited:q-draft".to_string(), "QsigDraft".to_string()));
+        pull_match(&mut conn, later);
+        refold(&mut conn);
+        let (draft_run, draft_account, run_id, run_account): (
+            Option<i64>,
+            Option<i64>,
+            i64,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT d.league_id, d.account_id, l.id, l.account_id FROM drafts d, leagues l",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("the draft and its run");
+        assert_eq!(draft_run, Some(run_id), "the draft stays in its run");
+        assert_eq!(draft_account, run_account);
     }
 
     #[test]
@@ -8303,6 +10300,7 @@ mod tests {
                 user_dropped_at_ms: input.user_dropped_at_ms,
                 edited_at_ms: input.edited_at_ms,
             },
+            draft_run: None,
         }
     }
 

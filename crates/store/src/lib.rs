@@ -22,6 +22,7 @@ pub mod deck_index;
 pub mod deck_pages;
 pub mod decks;
 pub mod deleted;
+pub mod draft_saves;
 pub mod endstep_captures;
 pub mod endstep_cards;
 pub mod endstep_replay;
@@ -42,6 +43,7 @@ pub mod imported_detail;
 pub mod league_sync;
 pub mod leagues;
 pub mod limited;
+mod limited_decks;
 pub mod manual;
 pub mod manual_rules;
 pub mod match_commanders;
@@ -288,6 +290,11 @@ const LATER_MIGRATIONS: &[&str] = &[
     // so reports sent signed out go again once signed in. This device's
     // reports sent before it are marked 1 (never sent again).
     include_str!("migrations/0030_outbox_sent_linked.sql"),
+    // drafts.synced_tournament_event_id and synced_tournament_name: the
+    // tournament a pulled draft run's bundle links its draft to and the
+    // event's name the sender's log gave, read by the league sync's refold.
+    // No backfill.
+    include_str!("migrations/0031_draft_synced_tournament.sql"),
 ];
 
 /// Embedded migrations: the baseline, then `LATER_MIGRATIONS`. The runner
@@ -326,6 +333,7 @@ pub fn open_writer(path: &Path) -> Result<Connection, StoreError> {
     // creates the database file's mode.
     make_private(path, PRIVATE_FILE_MODE);
     conn.busy_timeout(Duration::from_secs(5))?;
+    draft_saves::register(&conn)?;
     // Read before anything writes: switching to WAL changes the file header.
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if user_version > migration_count() {
@@ -389,6 +397,7 @@ pub fn open_reader(path: &Path) -> Result<Connection, StoreError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    draft_saves::register(&conn)?;
     conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     Ok(conn)
 }
@@ -2065,6 +2074,66 @@ mod tests {
         );
         let bad = conn.execute("UPDATE outbox SET sent_linked = 2", []);
         assert!(bad.is_err(), "sent_linked is 0 or 1");
+    }
+
+    #[test]
+    fn migration_0031_adds_synced_tournament_event_id_and_keeps_rows() {
+        let dir = TestDir::new("store-migration-0031");
+        let path = dir.join("mymtgo.sqlite");
+        baseline_with_rows(&path);
+        {
+            let mut conn = Connection::open(&path).expect("open");
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")
+                .expect("foreign keys off");
+            migrations()
+                .to_version(&mut conn, 30)
+                .expect("migration 30");
+            conn.execute_batch(
+                "INSERT INTO tournaments (id, mtgo_event_id, account_id, name, format, started_at)
+                 VALUES (1, 19990050, 1, 'Q Swiss', 'DFRAFRAFRA', 70);
+                 INSERT INTO drafts (id, draft_token, account_id, source, league_id, state,
+                     started_at, tournament_id, tournament_name, imported_from)
+                 VALUES (1, 'q-d1', 1, 'log', NULL, 'finished', 40, 1, 'Q Swiss', NULL),
+                        (2, 'q-d2', 1, 'imported', NULL, 'finished', 10, NULL, NULL, -7);",
+            )
+            .expect("rows");
+        }
+        let drafts = "SELECT id, draft_token, source, state, started_at,
+                          coalesce(tournament_id, -1), coalesce(tournament_name, '')
+                      FROM drafts WHERE ?1 = ?1 ORDER BY id";
+        let before = strings(&Connection::open(&path).expect("open"), drafts, "");
+
+        let conn = open_writer(&path).expect("the migration runs");
+        assert_eq!(count(&conn, "PRAGMA user_version"), migration_count());
+        assert_eq!(strings(&conn, drafts, ""), before);
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM drafts WHERE synced_tournament_event_id IS NULL"
+            ),
+            2,
+            "no backfill: only a pulled draft run sets it"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM drafts WHERE synced_tournament_name IS NULL"
+            ),
+            2
+        );
+        conn.execute(
+            "UPDATE drafts SET synced_tournament_event_id = 19990050,
+                 synced_tournament_name = 'Q Swiss' WHERE id = 2",
+            [],
+        )
+        .expect("a pulled link");
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM drafts WHERE synced_tournament_event_id = 19990050"
+            ),
+            1
+        );
     }
 
     #[test]

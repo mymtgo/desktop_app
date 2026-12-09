@@ -61,6 +61,7 @@ use crate::limited::{
     DRAFT_SELECT, cards_json, draft_at, draft_events, draft_state_str, parse_draft_state,
     parse_registered, registered, reservations_json, stored_cards, stored_picks,
 };
+use crate::limited_decks::{RunDeck, link_run_deck, mtgo_registered_decks, mtgo_run_deck_key};
 use crate::write::decode_raw;
 
 /// The derivation name the full sync records (`derivations.name`).
@@ -159,6 +160,11 @@ pub fn sync_owner(
         }
     }
     let mut out = SyncOutcome::default();
+    if let LeagueOwner::Account(account_id) = owner
+        && adopt_pulled_drafts(tx, account_id)?
+    {
+        out.limited_changed = true;
+    }
     let sources = read_sources(tx, owner)?;
     let mut leagues_changed = false;
 
@@ -212,9 +218,19 @@ pub fn sync_owner(
         assigned.changed |= again.changed;
         assigned.ids = again.ids;
     }
-    let runs = folded.runs;
+    let mut runs = folded.runs;
     leagues_changed |= assigned.changed;
     let mut limited_changed = assigned.changed;
+    // Each limited run's `limited:` deck, before the rows are written: the
+    // run's version is the deck's newest.
+    if let LeagueOwner::Account(account_id) = owner {
+        let before = tx.total_changes();
+        link_league_run_decks(tx, account_id, &mut runs, &assigned.ids, now_ms)?;
+        if tx.total_changes() != before {
+            leagues_changed = true;
+            limited_changed = true;
+        }
+    }
     let (constructed, limited) = write_runs(tx, owner, &runs, &assigned.ids)?;
     leagues_changed |= constructed || limited;
     limited_changed |= limited;
@@ -242,6 +258,15 @@ pub fn sync_owner(
         limited_changed = true;
     }
 
+    // 7. The `limited:` deck of each draft played in a tournament.
+    if let LeagueOwner::Account(account_id) = owner {
+        let before = tx.total_changes();
+        link_tournament_draft_decks(tx, account_id, now_ms)?;
+        if tx.total_changes() != before {
+            limited_changed = true;
+        }
+    }
+
     out.leagues_changed |= leagues_changed;
     out.limited_changed |= limited_changed;
     out.next_abandon_at = tx
@@ -256,8 +281,12 @@ pub fn sync_owner(
 /// and record the fold version and timezone (the full backfill).
 pub fn sync_all(conn: &mut Connection, tz: Tz, now_ms: i64) -> Result<SyncOutcome, StoreError> {
     let tx = conn.transaction()?;
+    let stale = !league_fold_current(&tx, tz)?;
+    if stale {
+        remove_draft_runs_pulled_as_leagues(&tx)?;
+    }
     let out = sync_every_owner(&tx, tz, now_ms)?;
-    if !league_fold_current(&tx, tz)? {
+    if stale {
         tx.execute(
             "INSERT INTO derivations (name, version, rebuilt_at) VALUES (?1, ?2, ?3)
              ON CONFLICT (name) DO UPDATE SET version = excluded.version,
@@ -272,6 +301,49 @@ pub fn sync_all(conn: &mut Connection, tz: Tz, now_ms: i64) -> Result<SyncOutcom
     }
     tx.commit()?;
     Ok(out)
+}
+
+/// One-time repair, run with the refold of a fold version raise (draft sync
+/// review I1): a 1.4 device knows no `draft_run` key, so it pulled a draft
+/// run bundle (`draft_{draft token}`) as an ordinary league, a `leagues` row
+/// holding the draft. Each such row goes (a pulled league's client id never
+/// starts with `draft_` otherwise), its draft and any match linked to it
+/// are freed, and the pull is forgotten (`synced_rows.hash`), so the next
+/// sync pulls the bundle again as a draft run. Nothing matches once
+/// repaired, so a later raise or timezone change finds nothing to do.
+fn remove_draft_runs_pulled_as_leagues(tx: &Transaction) -> Result<(), StoreError> {
+    let mut stray: Vec<(i64, Option<i64>, String)> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, imported_from, sync_client_id FROM leagues
+             WHERE source = 'imported' AND sync_client_id LIKE 'draft!_%' ESCAPE '!'",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        for row in rows {
+            stray.push(row?);
+        }
+    }
+    for (league_id, imported_from, client_id) in stray {
+        tx.prepare_cached(
+            "UPDATE drafts SET imported_league_from = NULL, league_event_id = NULL,
+                 mtgo_course_id = NULL
+             WHERE source = 'imported' AND ?1 IS NOT NULL AND imported_league_from = ?1",
+        )?
+        .execute([imported_from])?;
+        tx.prepare_cached("UPDATE drafts SET league_id = NULL WHERE league_id = ?1")?
+            .execute([league_id])?;
+        tx.prepare_cached(
+            "UPDATE matches SET league_linked = 0, league_id = NULL WHERE league_id = ?1",
+        )?
+        .execute([league_id])?;
+        tx.prepare_cached("DELETE FROM leagues WHERE id = ?1")?
+            .execute([league_id])?;
+        tx.prepare_cached(
+            "UPDATE synced_rows SET hash = NULL WHERE type = 'league' AND client_id = ?1",
+        )?
+        .execute([&client_id])?;
+    }
+    Ok(())
 }
 
 /// Sync every account, then the account-less 0.x data, inside `tx` (what
@@ -2476,7 +2548,94 @@ fn draft_tournaments(tx: &Transaction, account_id: i64) -> Result<LimitedTournam
             }
         }
     }
+    add_synced_draft_tournaments(tx, account_id, &mut found)?;
     Ok(found)
+}
+
+/// The pulled drafts no league holds (draft sync spec section C) that
+/// belong to this account: every listed match played with the draft's run deck
+/// `limited:<draft token>` is the account's, or, with no such match, the
+/// draft has no account and the deck is the account's. A draft run is
+/// pulled before its matches, often before any account exists here, so its
+/// account comes later. A draft that changes account leaves its tournament
+/// (the fold links it again). A pulled league's draft
+/// (`imported_league_from`) is never one: it keeps its run's account, even
+/// before the fold links it. Returns whether any draft moved.
+fn adopt_pulled_drafts(tx: &Transaction, account_id: i64) -> Result<bool, StoreError> {
+    let moved = tx
+        .prepare_cached(
+            "UPDATE drafts SET account_id = ?1, tournament_id = NULL, tournament_name = NULL
+             WHERE source = 'imported' AND imported_from < 0 AND league_id IS NULL
+               AND imported_league_from IS NULL AND detached_at IS NULL
+               AND account_id IS NOT ?1
+               AND ?1 = COALESCE(
+                   (SELECT MIN(m.account_id) FROM listed_matches m
+                    JOIN deck_versions v ON v.id = m.deck_version_id
+                    JOIN decks k ON k.id = v.deck_id
+                    WHERE k.mtgo_id = 'limited:' || drafts.draft_token
+                      AND m.account_id IS NOT NULL
+                    HAVING COUNT(DISTINCT m.account_id) = 1),
+                   CASE WHEN drafts.account_id IS NULL THEN
+                       (SELECT k.account_id FROM decks k
+                        WHERE k.mtgo_id = 'limited:' || drafts.draft_token)
+                   END)",
+        )?
+        .execute([account_id])?;
+    Ok(moved > 0)
+}
+
+/// The links pulled draft runs sent (draft sync spec section C): each of the
+/// account's drafts no league holds with `synced_tournament_event_id` names
+/// its draft to that tournament, as an `EventSyncData_t` line would, so the
+/// fold links it exactly and every refold keeps it. A tournament the
+/// account's own log already names a draft for keeps the log's. The event's
+/// name the sender's log gave stands in for this log's name (which wins),
+/// so the run reads by the same Swiss or elimination rule.
+fn add_synced_draft_tournaments(
+    tx: &Transaction,
+    account_id: i64,
+    found: &mut LimitedTournaments,
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT d.draft_token, d.synced_tournament_event_id, t.format,
+             COALESCE(t.started_at, d.ended_at, d.started_at, 0), d.synced_tournament_name
+         FROM drafts d
+         LEFT JOIN tournaments t ON t.mtgo_event_id = d.synced_tournament_event_id
+         WHERE d.account_id = ?1 AND d.synced_tournament_event_id IS NOT NULL
+             AND d.league_id IS NULL AND d.detached_at IS NULL
+         ORDER BY d.id",
+    )?;
+    let rows = stmt.query_map([account_id], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, Option<String>>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (draft_token, event_id, format, started_at, name) = row?;
+        if let Some(name) = name {
+            found.names.entry(event_id).or_insert(name);
+        }
+        match found
+            .inputs
+            .iter_mut()
+            .find(|input| input.event_id == event_id)
+        {
+            Some(input) if input.draft_token.is_some() || input.draft_id.is_some() => {}
+            Some(input) => input.draft_token = Some(draft_token),
+            None => found.inputs.push(DraftTournament {
+                event_id,
+                format,
+                first_match_at: started_at,
+                draft_token: Some(draft_token),
+                draft_id: None,
+            }),
+        }
+    }
+    Ok(())
 }
 
 /// `drafts.tournament_id` and `tournament_name` of the owner's drafts: the
@@ -2545,6 +2704,157 @@ fn write_draft_tournaments(
         }
     }
     Ok(!changes.is_empty())
+}
+
+// ---- Limited decks -----------------------------------------------------------
+
+/// Give each of the account's limited league runs its `limited:` deck
+/// (`limited_decks::link_run_deck`) and set the run's version to the row's
+/// (the deck's newest), so `write_runs` keeps what the link wrote.
+fn link_league_run_decks(
+    tx: &Transaction,
+    account_id: i64,
+    runs: &mut [Run],
+    ids: &[Option<i64>],
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    for (run, id) in runs.iter_mut().zip(ids) {
+        let Some(league_id) = *id else {
+            continue;
+        };
+        if !run.kind.is_limited() {
+            continue;
+        }
+        let Some(mtgo_id) = league_run_deck_key(tx, run, league_id)? else {
+            continue;
+        };
+        let decks = mtgo_registered_decks(tx, &run.match_tokens)?;
+        let run_deck = RunDeck {
+            account_id,
+            mtgo_id,
+            name: &run.name,
+            league_id: Some(league_id),
+            decks: &decks,
+            match_tokens: &run.match_tokens,
+            may_create: !is_pulled_league(tx, league_id)?,
+        };
+        if link_run_deck(tx, &run_deck, now_ms)?.is_some() {
+            run.deck_version_id = tx
+                .prepare_cached("SELECT deck_version_id FROM leagues WHERE id = ?1")?
+                .query_row([league_id], |row| row.get(0))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether league `league_id` was pulled from another device (an imported
+/// row with a pulled id, `sync::pulled_legacy_id`; a 0.x import's id is
+/// positive).
+fn is_pulled_league(tx: &Transaction, league_id: i64) -> Result<bool, StoreError> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT source = 'imported' AND imported_from < 0 FROM leagues WHERE id = ?1",
+        )?
+        .query_row([league_id], |row| row.get(0))?)
+}
+
+/// The key of a limited league run's deck: the `limited:` deck the run
+/// already has (its row's deck, else the deck of the version the fold gave
+/// it, as a run imported from 0.x or pulled has), so a run keeps its deck
+/// whatever key made it; else `mtgo_run_deck_key`.
+fn league_run_deck_key(
+    tx: &Transaction,
+    run: &Run,
+    league_id: i64,
+) -> Result<Option<String>, StoreError> {
+    let held: Option<String> = tx
+        .prepare_cached(
+            "SELECT d.mtgo_id FROM leagues l JOIN decks d ON d.id = l.deck_id
+             WHERE l.id = ?1 AND d.mtgo_id LIKE 'limited:%'",
+        )?
+        .query_row([league_id], |row| row.get(0))
+        .optional()?;
+    if held.is_some() {
+        return Ok(held);
+    }
+    if let Some(version) = run.deck_version_id {
+        let played: Option<String> = tx
+            .prepare_cached(
+                "SELECT d.mtgo_id FROM deck_versions v JOIN decks d ON d.id = v.deck_id
+                 WHERE v.id = ?1 AND d.mtgo_id LIKE 'limited:%'",
+            )?
+            .query_row([version], |row| row.get(0))
+            .optional()?;
+        if played.is_some() {
+            return Ok(played);
+        }
+    }
+    let client_id = sync_client_id(tx, league_id)?;
+    Ok(mtgo_run_deck_key(
+        run.kind,
+        run.draft_token.as_deref(),
+        client_id.as_deref(),
+    ))
+}
+
+/// Give each of the account's drafts played in a tournament (no `leagues`
+/// row) its `limited:<draft token>` deck, from the registered decks of the
+/// account's listed matches of that tournament (the run
+/// `leagues::stored_tournament_drafts` reads). A draft no tournament holds
+/// has no matches, so no registered deck and no deck.
+fn link_tournament_draft_decks(
+    tx: &Transaction,
+    account_id: i64,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    // (tournament row, draft token, the event's name, pulled from another
+    // device: an imported draft with a pulled id)
+    let mut drafts: Vec<(i64, String, Option<String>, bool)> = Vec::new();
+    {
+        let mut stmt = tx.prepare_cached(
+            "SELECT d.tournament_id, d.draft_token, COALESCE(d.tournament_name, t.name),
+                 d.source = 'imported' AND d.imported_from < 0
+             FROM drafts d JOIN tournaments t ON t.id = d.tournament_id
+             WHERE d.account_id = ?1 AND d.detached_at IS NULL AND d.league_id IS NULL
+             ORDER BY d.id",
+        )?;
+        let rows = stmt.query_map([account_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        for row in rows {
+            drafts.push(row?);
+        }
+    }
+    for (tournament_id, draft_token, name, pulled) in drafts {
+        let Some(mtgo_id) = mtgo_run_deck_key(LeagueKind::Draft, Some(&draft_token), None) else {
+            continue;
+        };
+        let mut tokens: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT token FROM listed_matches
+                 WHERE tournament_id = ?1 AND account_id = ?2 AND state <> 'pending'
+                 ORDER BY started_at, id",
+            )?;
+            let rows = stmt.query_map(params![tournament_id, account_id], |row| row.get(0))?;
+            for row in rows {
+                tokens.push(row?);
+            }
+        }
+        let decks = mtgo_registered_decks(tx, &tokens)?;
+        let name = name.unwrap_or_else(|| "Draft".to_string());
+        let run_deck = RunDeck {
+            account_id,
+            mtgo_id,
+            name: &name,
+            league_id: None,
+            decks: &decks,
+            match_tokens: &tokens,
+            may_create: !pulled,
+        };
+        link_run_deck(tx, &run_deck, now_ms)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6089,5 +6399,490 @@ mod tests {
             merge(&mut conn, true);
             assert_eq!(sync_id_of(&conn, "q-winner"), Some(winner_id));
         }
+    }
+
+    // ---- A limited deck per MTGO limited run (draft sync spec section A) ----
+
+    /// The run's deck (`leagues.deck_id`): its MTGO id, format and account.
+    fn run_deck(conn: &Connection, run_key: &str) -> Option<(String, String, Option<i64>)> {
+        conn.query_row(
+            "SELECT d.mtgo_id, d.format, d.account_id FROM leagues l
+             JOIN decks d ON d.id = l.deck_id WHERE l.run_key = ?1",
+            [run_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .expect("run deck")
+    }
+
+    /// Each match with a registered deck: its token, its deck's MTGO id and
+    /// whether its version is its own registered deck.
+    fn played_decks(conn: &Connection) -> Vec<String> {
+        rows_of(
+            conn,
+            "SELECT m.token, d.mtgo_id, v.signature = s.signature
+             FROM matches m
+             JOIN limited_deck_snapshots s ON s.match_id = m.id AND s.source = 'registered'
+             LEFT JOIN deck_versions v ON v.id = m.deck_version_id
+             LEFT JOIN decks d ON d.id = v.deck_id
+             ORDER BY m.token",
+        )
+    }
+
+    fn versions_of_deck(conn: &Connection, mtgo_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM deck_versions v JOIN decks d ON d.id = v.deck_id
+             WHERE d.mtgo_id = ?1",
+            [mtgo_id],
+            |row| row.get(0),
+        )
+        .expect("versions")
+    }
+
+    /// The run's version is its deck's newest (the last registered deck).
+    fn run_version_is_newest(conn: &Connection, run_key: &str) -> bool {
+        conn.query_row(
+            "SELECT l.deck_version_id = (SELECT v.id FROM deck_versions v
+                 WHERE v.deck_id = l.deck_id ORDER BY v.modified_at DESC, v.id DESC LIMIT 1)
+             FROM leagues l WHERE l.run_key = ?1",
+            [run_key],
+            |row| row.get(0),
+        )
+        .expect("run version")
+    }
+
+    #[test]
+    fn a_draft_league_run_gets_its_limited_deck() {
+        let (_dir, mut conn) = db("league-sync-draft-deck");
+        let account = ingest_fixture(&mut conn, "draft_hobbit", false);
+        let key = format!("draft:{HOBBIT_DRAFT}");
+        let deck_key = format!("limited:{HOBBIT_DRAFT}");
+        assert_eq!(
+            run_deck(&conn, &key),
+            Some((deck_key.clone(), "Limited".to_string(), Some(account)))
+        );
+        let distinct = number(
+            &conn,
+            "SELECT COUNT(DISTINCT signature) FROM limited_deck_snapshots
+             WHERE source = 'registered'",
+        );
+        assert_eq!(versions_of_deck(&conn, &deck_key), distinct);
+        let decks = played_decks(&conn);
+        assert_eq!(decks.len(), 3);
+        for row in &decks {
+            assert!(
+                row.ends_with(&format!("Text(\"{deck_key}\") | Integer(1)")),
+                "{row}"
+            );
+        }
+        assert!(run_version_is_newest(&conn, &key));
+    }
+
+    #[test]
+    fn a_sealed_run_gets_its_limited_deck() {
+        let (_dir, mut conn) = db("league-sync-sealed-deck");
+        sealed_steps(&mut conn, false);
+        let key = format!("{LEAGUE}:q-sealed-0");
+        let client_id: String = conn
+            .query_row(
+                "SELECT sync_client_id FROM leagues WHERE run_key = ?1",
+                [&key],
+                |row| row.get(0),
+            )
+            .expect("client id");
+        let deck_key = format!("limited:sealed_{client_id}");
+        let (mtgo_id, format, _) = run_deck(&conn, &key).expect("deck");
+        assert_eq!(
+            (mtgo_id.as_str(), format.as_str()),
+            (deck_key.as_str(), "Limited")
+        );
+        assert_eq!(versions_of_deck(&conn, &deck_key), 3);
+        let decks = played_decks(&conn);
+        assert_eq!(decks.len(), 3);
+        for row in &decks {
+            assert!(
+                row.ends_with(&format!("Text(\"{deck_key}\") | Integer(1)")),
+                "{row}"
+            );
+        }
+        assert!(run_version_is_newest(&conn, &key));
+    }
+
+    /// Swiss Draft `SWISS` (three rounds after `DRAFT`), each round with
+    /// its registered deck (rounds 1 and 2 the same list).
+    fn swiss_with_decks(conn: &mut Connection) {
+        swiss_rounds(conn, BASE + 37 * MINUTE);
+        leagueless_draft(conn, BASE);
+        let file_id = insert_log_file(conn, &new_log_file("Q/swiss.log")).expect("file");
+        let mut events = Vec::new();
+        for round in 1..=3u64 {
+            let token = format!("q-swiss-{round}");
+            let extra = if round == 3 { 1 } else { 0 };
+            let raw = registered_line(&token, 2000..2040 + extra);
+            events.push(registered_event(file_id, round * 100, &token, raw));
+        }
+        store_events(conn, events);
+    }
+
+    #[test]
+    fn a_swiss_draft_gets_its_limited_deck_without_a_league_row() {
+        let (_dir, mut conn) = db("league-sync-swiss-deck");
+        swiss_with_decks(&mut conn);
+        sync(&mut conn, BASE + 5 * HOUR);
+        assert_eq!(draft_tournament(&conn).0, Some(SWISS));
+        let deck_key = format!("limited:{DRAFT}");
+        let decks = played_decks(&conn);
+        assert_eq!(decks.len(), 3);
+        for row in &decks {
+            assert!(
+                row.ends_with(&format!("Text(\"{deck_key}\") | Integer(1)")),
+                "{row}"
+            );
+        }
+        assert_eq!(versions_of_deck(&conn, &deck_key), 2);
+        let (format, account): (String, i64) = conn
+            .query_row(
+                "SELECT format, account_id FROM decks WHERE mtgo_id = ?1",
+                [&deck_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("deck");
+        assert_eq!(
+            (format.as_str(), account),
+            ("Limited", account_id(&conn, "Qlocal"))
+        );
+        assert_eq!(number(&conn, "SELECT COUNT(*) FROM leagues"), 0);
+    }
+
+    #[test]
+    fn an_imported_run_keeps_its_0x_deck() {
+        let (_dir, mut conn) = db("league-sync-imported-deck");
+        // 0.x's deck for the run, pulled before the log was read: no account
+        // yet, one version of an older list.
+        let deck_key = format!("limited:{HOBBIT_DRAFT}");
+        conn.execute(
+            "INSERT INTO decks (mtgo_id, name, format, created_at, updated_at, source)
+             VALUES (?1, 'Q 0.x draft', 'Limited', 0, 0, 'file')",
+            [&deck_key],
+        )
+        .expect("deck");
+        let deck_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO deck_versions (deck_id, signature, modified_at) VALUES (?1, 'Q-OLD', 1)",
+            [deck_id],
+        )
+        .expect("version");
+        let account = ingest_fixture(&mut conn, "draft_hobbit", false);
+        assert_eq!(
+            number(
+                &conn,
+                "SELECT COUNT(*) FROM decks WHERE mtgo_id LIKE 'limited:%'"
+            ),
+            1
+        );
+        let (kept_id, owner): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT id, account_id FROM decks WHERE mtgo_id = ?1",
+                [&deck_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("deck");
+        assert_eq!((kept_id, owner), (deck_id, Some(account)));
+        let distinct = number(
+            &conn,
+            "SELECT COUNT(DISTINCT signature) FROM limited_deck_snapshots
+             WHERE source = 'registered'",
+        );
+        assert_eq!(versions_of_deck(&conn, &deck_key), distinct + 1);
+
+        // A run whose deck is keyed otherwise (as 0.x keyed it) keeps it.
+        conn.execute(
+            "UPDATE decks SET mtgo_id = 'limited:q-0x-key' WHERE id = ?1",
+            [deck_id],
+        )
+        .expect("rekey");
+        sync(&mut conn, load_fixture("draft_hobbit").meta.now_ms());
+        assert_eq!(
+            number(
+                &conn,
+                "SELECT COUNT(*) FROM decks WHERE mtgo_id LIKE 'limited:%'"
+            ),
+            1
+        );
+        let key = format!("draft:{HOBBIT_DRAFT}");
+        assert_eq!(
+            run_deck(&conn, &key).map(|(mtgo_id, _, _)| mtgo_id),
+            Some("limited:q-0x-key".to_string())
+        );
+    }
+
+    #[test]
+    fn a_match_on_another_deck_is_not_moved() {
+        let (_dir, mut conn) = db("league-sync-other-deck");
+        sealed_steps(&mut conn, false);
+        conn.execute_batch(
+            "INSERT INTO decks (id, mtgo_id, name, format, created_at, updated_at, source)
+                 VALUES (900, '900', 'Qother', 'Modern', 0, 0, 'file');
+             INSERT INTO deck_versions (id, deck_id, signature, modified_at)
+                 VALUES (901, 900, 'Q-OTHER', 0);
+             UPDATE matches SET deck_version_id = 901 WHERE token = 'q-sealed-1';",
+        )
+        .expect("other deck");
+        sync(&mut conn, BASE + 10 * HOUR);
+        let on_other: i64 = conn
+            .query_row(
+                "SELECT deck_version_id FROM matches WHERE token = 'q-sealed-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("match");
+        assert_eq!(on_other, 901);
+    }
+
+    #[test]
+    fn a_run_with_no_registered_deck_gets_no_deck() {
+        let (_dir, mut conn) = db("league-sync-no-registered");
+        let file_id = file(&conn);
+        store_events(&mut conn, vec![joined(file_id, 10, LEAGUE, BASE - MINUTE)]);
+        store_views(
+            &mut conn,
+            vec![
+                league_view("q-sealed-0", LEAGUE, Some("S6FRA"), BASE),
+                league_view("q-sealed-1", LEAGUE, Some("S6FRA"), BASE + HOUR),
+            ],
+        );
+        sync(&mut conn, BASE + 10 * HOUR);
+        assert_eq!(members(&conn, &format!("{LEAGUE}:q-sealed-0")).len(), 2);
+        assert_eq!(number(&conn, "SELECT COUNT(*) FROM decks"), 0);
+        assert_eq!(
+            number(
+                &conn,
+                "SELECT COUNT(*) FROM leagues WHERE deck_id IS NOT NULL
+                 OR deck_version_id IS NOT NULL"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn a_second_sync_writes_nothing() {
+        let (_dir, mut conn) = db("league-sync-deck-twice");
+        sealed_steps(&mut conn, false);
+        swiss_with_decks(&mut conn);
+        sync(&mut conn, BASE + 10 * HOUR);
+        let times = rows_of(
+            &conn,
+            "SELECT id, modified_at FROM deck_versions ORDER BY id",
+        );
+        let before = conn.total_changes();
+        let outcome = sync(&mut conn, BASE + 10 * HOUR);
+        assert!(!outcome.leagues_changed && !outcome.limited_changed);
+        assert_eq!(conn.total_changes(), before);
+        assert_eq!(
+            rows_of(
+                &conn,
+                "SELECT id, modified_at FROM deck_versions ORDER BY id"
+            ),
+            times
+        );
+
+        // Live equals rebuild: synced after every step, the same rows.
+        let (_live_dir, mut live) = db("league-sync-deck-live");
+        sealed_steps(&mut live, true);
+        swiss_with_decks(&mut live);
+        sync(&mut live, BASE + 10 * HOUR);
+        let decks = |conn: &Connection| {
+            rows_of(
+                conn,
+                "SELECT d.mtgo_id, d.format, d.name, v.signature, v.modified_at
+                 FROM decks d JOIN deck_versions v ON v.deck_id = d.id
+                 ORDER BY d.mtgo_id, v.signature",
+            )
+        };
+        assert_eq!(decks(&live), decks(&conn));
+        assert_eq!(played_decks(&live), played_decks(&conn));
+    }
+
+    #[test]
+    fn the_fold_version_raise_links_existing_runs() {
+        let (_dir, mut conn) = db("league-sync-deck-refold");
+        sealed_steps(&mut conn, false);
+        // As an older fold left the database: no limited deck at all.
+        conn.execute_batch(&format!(
+            "UPDATE matches SET deck_version_id = NULL;
+             UPDATE leagues SET deck_id = NULL, deck_version_id = NULL;
+             DELETE FROM deck_versions;
+             DELETE FROM decks;
+             UPDATE derivations SET version = {} WHERE name = '{LEAGUE_FOLD_DERIVATION}';",
+            FOLD_VERSION - 1
+        ))
+        .expect("an older fold");
+        assert!(!league_fold_current(&conn, UTC).expect("current"));
+        let far_future = BASE + 1_000 * 24 * HOUR;
+        let candidates = |conn: &Connection, tier: mymtgo_api::Tier| -> Vec<String> {
+            crate::sync::match_candidates(conn, tier, far_future)
+                .expect("candidates")
+                .into_iter()
+                .map(|candidate| candidate.client_id)
+                .collect()
+        };
+        assert!(candidates(&conn, mymtgo_api::Tier::Supporter).is_empty());
+
+        sync(&mut conn, BASE + 10 * HOUR);
+        assert!(league_fold_current(&conn, UTC).expect("current"));
+        let unslotted: Vec<String> = crate::sync::limited_decks_without_slot(&conn)
+            .expect("slots")
+            .into_iter()
+            .map(|(mtgo_id, _)| mtgo_id)
+            .collect();
+        assert_eq!(unslotted.len(), 1);
+        assert!(unslotted[0].starts_with("limited_sealed_"), "{unslotted:?}");
+        // The Supporter run turns the slot on.
+        conn.execute(
+            "UPDATE decks SET cloud_sync_enabled = 1 WHERE mtgo_id LIKE 'limited:%'",
+            [],
+        )
+        .expect("slot");
+        let tokens: Vec<String> = (0..3).map(|index| format!("q-sealed-{index}")).collect();
+        assert_eq!(candidates(&conn, mymtgo_api::Tier::Supporter), tokens);
+        assert!(candidates(&conn, mymtgo_api::Tier::Free).is_empty());
+    }
+
+    #[test]
+    fn a_limited_match_with_a_deck_stays_limited() {
+        let (_dir, mut conn) = db("league-sync-deck-stays-limited");
+        sealed_steps(&mut conn, false);
+        let token = "q-sealed-0";
+        let match_id = crate::test_support::match_id(&conn, token);
+        let account = account_id(&conn, "Qlocal");
+        let (deck_id, version_id): (i64, i64) = conn
+            .query_row(
+                "SELECT v.deck_id, v.id FROM matches m
+                 JOIN deck_versions v ON v.id = m.deck_version_id WHERE m.token = ?1",
+                [token],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the match has its run deck");
+        // Everything a constructed match would need to be read further: games
+        // synced, a game card, and an archetype on the player seat.
+        conn.execute_batch(&format!(
+            "UPDATE matches SET games_synced_at = 1 WHERE id = {match_id};
+             INSERT INTO archetypes (uuid, name, format, source, created_at, updated_at)
+                 VALUES ('aaaaaaaa-1111-4111-8111-111111111111', 'Qarch', 'CMODERN',
+                     'downloaded', 0, 0);
+             INSERT INTO match_archetypes (match_id, is_opponent, archetype_id, confidence)
+                 VALUES ({match_id}, 0, (SELECT id FROM archetypes
+                     WHERE uuid = 'aaaaaaaa-1111-4111-8111-111111111111'), 1.0);
+             UPDATE games SET mtgo_game_id = 7000 + game_number WHERE match_id = {match_id};
+             INSERT INTO game_cards (game_id, side, catalog_id, main_qty)
+                 SELECT id, 'local', 1000, 1 FROM games WHERE match_id = {match_id};"
+        ))
+        .expect("constructed-like extras");
+
+        // Archetype detection: a limited format, and no deck archetype.
+        let input = crate::archetypes::detection_input(&conn, match_id)
+            .expect("detection")
+            .expect("ready");
+        assert!(input.format.as_deref().is_some_and(archetypes::is_limited));
+        assert_eq!(input.deck_archetype_id, None);
+
+        // The deck list leaves the run's deck out.
+        let page = crate::deck_pages::deck_list(
+            &conn,
+            &crate::deck_pages::DeckListFilter {
+                account_id: None,
+                platform: crate::Platform::Mtgo,
+                format: None,
+                recent: false,
+                search: None,
+                hide_archived: false,
+                sort: crate::deck_pages::DeckSort::default(),
+                page: 1,
+                per_page: 50,
+                archetype: None,
+            },
+        )
+        .expect("deck list");
+        assert!(page.decks.iter().all(|deck| deck.id != deck_id));
+
+        // The dashboard's Recent decks are constructed decks (the drafts
+        // have their own entries).
+        let recent = crate::dashboard::recent_decks(
+            &conn,
+            Some(account),
+            crate::Platform::Mtgo,
+            &crate::dashboard::FormatFilter::All,
+        )
+        .expect("recent decks");
+        assert!(recent.iter().all(|found| found.deck.id != deck_id));
+
+        // The dashboard's Results chart (its daily tooltip groups by deck)
+        // and Recent matches read no deck for it (review I4).
+        let all_time = decks::stats::Range::all_time();
+        let window = crate::dashboard::window_matches(
+            &conn,
+            Some(account),
+            crate::Platform::Mtgo,
+            all_time,
+            &crate::dashboard::FormatFilter::All,
+        )
+        .expect("window matches");
+        let played = window
+            .iter()
+            .find(|played| played.token == token)
+            .expect("in the window");
+        assert_eq!(played.deck, None);
+        let recent = crate::dashboard::recent_matches(
+            &conn,
+            Some(account),
+            crate::Platform::Mtgo,
+            all_time,
+            &crate::dashboard::FormatFilter::All,
+        )
+        .expect("recent matches");
+        assert!(!recent.is_empty());
+        assert!(
+            recent
+                .iter()
+                .all(|played| played.deck_id.is_none() && played.deck_name.is_none())
+        );
+
+        // The overlay's idle card shows no run deck as the last played deck
+        // (review M1).
+        assert_eq!(
+            crate::overlay::last_played_deck(&conn).expect("overlay"),
+            None
+        );
+
+        // Wrapped's deck cards read no deck for it.
+        let window = wrapped::year_window(2026, UTC);
+        let wrapped =
+            crate::wrapped_read::wrapped_input(&conn, 2026, window, UTC, BASE).expect("wrapped");
+        assert!(
+            wrapped
+                .matches
+                .iter()
+                .all(|played| played.deck_id.is_none())
+        );
+        assert!(wrapped.decks.is_empty());
+
+        // A match edit never puts a limited match on it, nor on any deck.
+        let outcome = crate::match_edits::edit_match(
+            &mut conn,
+            &crate::match_edits::MatchEdit::SetDeckVersion {
+                tokens: vec![token.to_string()],
+                deck_version_id: version_id,
+            },
+        )
+        .expect("edit");
+        assert_eq!(outcome, crate::match_edits::MatchEditOutcome::LimitedDeck);
+
+        // Never reported to the API, nor its card stats.
+        let reports = crate::api_reads::report_candidates(&conn, 50, "1.0.0", BASE + 100 * HOUR)
+            .expect("reports");
+        assert!(reports.iter().all(|input| input.match_token != token));
+        let stats = crate::api_reads::card_stats_candidates(&conn, 50, BASE + 100 * HOUR)
+            .expect("card stats");
+        assert!(stats.iter().all(|game| game.match_token != token));
     }
 }

@@ -36,7 +36,7 @@
 /// The store's league sync records it in `derivations ('league_fold')` and
 /// refolds every owner when the stored version is lower: bump it whenever a
 /// rule change can change a stored run or draft.
-pub const FOLD_VERSION: i64 = 4;
+pub const FOLD_VERSION: i64 = 5;
 
 pub mod arena_runs;
 pub mod bars;

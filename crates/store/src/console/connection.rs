@@ -38,6 +38,7 @@ pub fn open_console(path: &Path) -> Result<Connection, StoreError> {
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES)?;
+    crate::draft_saves::register(&conn)?;
     for view in views::ALL {
         conn.execute_batch(&format!("CREATE TEMP VIEW {} AS {}", view.name, view.sql))?;
     }

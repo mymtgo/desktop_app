@@ -270,9 +270,12 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/store/src/league_sync.rs",
         "leagues",
-        8,
+        12,
         "the league sync folds and carries every row: a removed row is input (spec 4.4); a \
-         merge reads both rows' sync ids and whether the winner is a 0.x row",
+         merge reads both rows' sync ids and whether the winner is a 0.x row; a limited run's \
+         row gives its deck key and takes the linked version, removed ones too, and whether it \
+         was pulled (a pulled run never makes its own deck); the 1.4 repair finds every pulled \
+         `draft_` row, removed or not",
     ),
     (
         "crates/store/src/league_sync.rs",
@@ -304,6 +307,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         "matches",
         1,
         "one deck snapshot by match token",
+    ),
+    (
+        "crates/store/src/limited_decks.rs",
+        "matches",
+        1,
+        "a run's registered deck snapshots by match token, hidden members too (as the league \
+         sync's snapshots)",
     ),
     (
         "crates/store/src/manual.rs",
@@ -366,11 +376,13 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/store/src/sync.rs",
         "leagues",
-        13,
+        15,
         "sync pushes and pulls every row; a deletion travels in its bundle (spec 6); a manual \
          league is found by its stored sync id, else by token and start; an Arena course run's \
          bundle, and whether a league is an Arena run, read its row by id, removed ones too; a \
-         pulled Arena run's player fields are weighed against its row, removed ones too",
+         pulled Arena run's player fields are weighed against its row, removed ones too; a \
+         draft outside a league that joined one is sent removed at its league's start, \
+         whatever that league's state (draft sync spec section B)",
     ),
     (
         "crates/store/src/sync.rs",

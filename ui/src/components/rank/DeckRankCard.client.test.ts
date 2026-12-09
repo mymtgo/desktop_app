@@ -12,8 +12,8 @@ const RANK: DeckRankView = {
     seasonEndMs: null,
     current: 'Silver 2',
     points: [
-      { atMs: 1_000, steps: 30, label: 'Silver 3', mythic: false },
-      { atMs: 2_000, steps: 36, label: 'Silver 2', mythic: false },
+      { atMs: 1_000, steps: 30, label: 'Silver 3', mythic: false, mythicPercentile: null, mythicPlacement: null },
+      { atMs: 2_000, steps: 36, label: 'Silver 2', mythic: false, mythicPercentile: null, mythicPlacement: null },
     ],
     gaps: [{ from: 0, to: 1, kind: 'attributed', changeSteps: 6, ofDeck: true, bestOf: null }],
     matches: [{ token: 'a', atMs: 1_500, outcome: 'win', ofDeck: true, bestOf: null, manual: false, gap: 0 }],

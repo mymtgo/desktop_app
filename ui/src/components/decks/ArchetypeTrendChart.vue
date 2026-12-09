@@ -2,17 +2,23 @@
 import { useElementSize } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 import type { DeckTrendView, PeerDayView } from '@/bindings'
+import ChartRangeTooltip from '@/components/charts/ChartRangeTooltip.vue'
+import ChartScrubLayer from '@/components/charts/ChartScrubLayer.vue'
+import ChartTooltip from '@/components/charts/ChartTooltip.vue'
+import ChartTooltipRow from '@/components/charts/ChartTooltipRow.vue'
+import { useChartScrub } from '@/composables/useChartScrub'
 import {
   axisDays,
   bucketLabel,
   chartPoints,
+  chartRangeSummary,
   dayRange,
   dayTickLabel,
   dayTicks,
+  deckRangeRows,
   letterRecord,
   linearScale,
   linePath,
-  nearestIndex,
   pointMatches,
   sessionLine,
   trendStyle,
@@ -25,7 +31,8 @@ import { readStored, writeStored } from '@/lib/browserStorage'
  * The archetype Trends tab's chart. Overall draws the archetype as the
  * results chart does: each day's own win rate as sessions and the trend over
  * the matches in order. Per deck draws one trend line per deck. Every line
- * keeps its value on days without a match.
+ * keeps its value on days without a match. Dragging sums up the days between
+ * (in Per deck, each deck's record too).
  */
 const props = defineProps<{
   /** The archetype's days with a match, oldest first. */
@@ -122,13 +129,16 @@ const deckLines = computed<Line[]>(() =>
 const activeKey = ref<string | null>(null)
 /** The legend entry holding keyboard focus; its raise outlasts the pointer. */
 const focusedKey = ref<string | null>(null)
-const hovered = ref<number | null>(null)
+
+const plot = computed(() => ({ left, top, right: right.value, bottom: bottom.value }))
+const scrub = useChartScrub({ xs, width, top, resetOn: [mode, () => props.decks, () => props.overall] })
+const { hovered, hoveredX, range, tooltipStyle } = scrub
 
 // A mode change or a new range can drop the line under the pointer.
 watch([mode, () => props.decks], () => {
   focusedKey.value = null
   activeKey.value = null
-  hovered.value = null
+  scrub.onLeave()
 })
 
 /** Per deck's lines in drawing order: the raised one last, so it sits on top. */
@@ -148,26 +158,15 @@ function lineWidth(line: Line): number {
   return activeKey.value === line.key ? 3.5 : 2
 }
 
-function indexAt(event: MouseEvent): number | null {
-  // Measure from the svg, not the element: the points' x is in svg space.
-  const target = event.currentTarget as SVGGraphicsElement
-  const box = (target.ownerSVGElement ?? target).getBoundingClientRect()
-  const index = nearestIndex(xs.value, event.clientX - box.left)
-  return index < 0 ? null : index
-}
-
-function onPlotMove(event: MouseEvent) {
-  hovered.value = indexAt(event)
-}
-
+/** A line's wide hit path raises it (not while a range is being dragged), and hovers and drags as the plot does. */
 function onLineMove(event: MouseEvent, line: Line) {
-  activeKey.value = line.key
-  hovered.value = indexAt(event)
+  if (!range.value) activeKey.value = line.key
+  scrub.onMove(event)
 }
 
 function leaveLine() {
   activeKey.value = focusedKey.value
-  hovered.value = null
+  scrub.onLeave()
 }
 
 function focusEntry(key: string) {
@@ -190,8 +189,6 @@ const hoveredPoint = computed(() => {
   const point = points?.[hovered.value]
   return point && point.trend !== null ? point : null
 })
-
-const hoveredX = computed(() => (hovered.value === null ? 0 : xs.value[hovered.value]))
 
 /** Dots on the lines at the hovered day; none where a line has no value. */
 const hoveredDots = computed(() => {
@@ -226,11 +223,13 @@ const tooltip = computed(() => {
   }
 })
 
-const tooltipStyle = computed(() =>
-  hoveredX.value > width.value / 2
-    ? { right: `${width.value - hoveredX.value + 12}px`, top: `${top}px` }
-    : { left: `${hoveredX.value + 12}px`, top: `${top}px` },
-)
+/** The selected days summed up: Overall's, or in Per deck the archetype's record and each deck's. */
+const rangeTip = computed(() => {
+  if (!range.value) return null
+  const summary = chartRangeSummary(overallPoints.value, range.value)
+  if (!summary || mode.value === 'overall') return summary
+  return { ...summary, trend: null, decks: deckRangeRows(deckLines.value, range.value) }
+})
 
 const legend = computed(() =>
   props.decks.map((deck) => {
@@ -302,20 +301,8 @@ const legend = computed(() =>
             <text :x="tick.x" :y="bottom + 16" text-anchor="middle" class="fill-muted-foreground">{{ tick.label }}</text>
           </g>
 
-          <!-- The plot catches the pointer between lines (Overall's crosshair). -->
-          <rect
-            :x="left"
-            :y="top"
-            :width="Math.max(0, right - left)"
-            :height="bottom - top"
-            fill="transparent"
-            @mousemove="onPlotMove"
-            @mouseleave="hovered = null"
-          />
-
-          <g v-if="mode === 'overall' && hoveredPoint" class="pointer-events-none">
-            <line :x1="hoveredX" :x2="hoveredX" :y1="top" :y2="bottom" class="chart-crosshair" />
-          </g>
+          <!-- Under the lines: Per deck's hit paths raise a line and pass the pointer on. -->
+          <ChartScrubLayer :scrub="scrub" :plot="plot" :crosshair="hoveredPoint !== null" />
 
           <template v-if="mode === 'overall'">
             <path
@@ -366,36 +353,28 @@ const legend = computed(() =>
               stroke-width="12"
               stroke-linejoin="round"
               style="pointer-events: stroke"
+              class="cursor-crosshair"
+              @mousedown="scrub.onDown"
               @mousemove="onLineMove($event, line)"
               @mouseleave="leaveLine"
             />
           </g>
 
-          <circle
-            v-for="(dot, i) in hoveredDots"
-            :key="`hover${i}`"
-            :cx="hoveredX"
-            :cy="dot.y"
-            r="4"
-            :fill="dot.fill"
-            class="pointer-events-none"
-          />
+          <g v-if="hoveredX !== null" class="pointer-events-none">
+            <circle v-for="(dot, i) in hoveredDots" :key="i" :cx="hoveredX" :cy="dot.y" r="4" :fill="dot.fill" />
+          </g>
         </svg>
 
-        <div
-          v-if="tooltip"
-          class="pointer-events-none absolute z-10 min-w-36 rounded-lg border border-border bg-popover px-3 py-2 leading-normal text-popover-foreground shadow-md"
-          :style="tooltipStyle"
-        >
-          <div class="text-[11px] opacity-60">{{ tooltip.heading }}</div>
+        <ChartRangeTooltip v-if="rangeTip" :summary="rangeTip" :style="tooltipStyle" />
+
+        <ChartTooltip v-else-if="tooltip" :heading="tooltip.heading" class="min-w-36" :style="tooltipStyle">
           <div v-if="tooltip.name" class="max-w-56 truncate text-xs font-medium">{{ tooltip.name }}</div>
           <div class="text-sm font-semibold">{{ tooltip.title }}</div>
           <div v-if="tooltip.detail" class="text-xs opacity-80">{{ tooltip.detail }}</div>
-          <div v-if="tooltip.trend" class="mt-1.5 flex items-center justify-between gap-3 text-xs">
-            <span>Trend</span>
+          <ChartTooltipRow v-if="tooltip.trend" label="Trend" class="mt-1.5">
             <span class="font-semibold">{{ tooltip.trend }}</span>
-          </div>
-        </div>
+          </ChartTooltipRow>
+        </ChartTooltip>
       </div>
 
       <ul
@@ -449,11 +428,6 @@ const legend = computed(() =>
 .chart-axis {
   stroke: var(--color-border);
   stroke-opacity: 0.3;
-}
-
-.chart-crosshair {
-  stroke: var(--color-muted-foreground);
-  stroke-opacity: 0.5;
 }
 
 .chart-line {

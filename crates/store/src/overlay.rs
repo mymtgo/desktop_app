@@ -945,28 +945,38 @@ fn format_deck_refs(
 /// The deck of the most recently started MTGO match that has a deck version,
 /// with its cover (0.x `FindLastPlayedDeck`): the idle card's deck and the
 /// settings preview's real deck.
+///
+/// Never an MTGO limited run's `limited:` deck, as before those runs had one:
+/// the rows come newest first and the first deck that is not one wins.
 pub fn last_played_deck(conn: &Connection) -> Result<Option<OverlayDeck>, StoreError> {
-    Ok(conn
-        .prepare_cached(&last_played_deck_sql())?
-        .query_row([], |row| deck_row(row, 0))
-        .optional()?)
+    let mut stmt = conn.prepare_cached(&last_played_deck_sql())?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let is_run_deck: bool = row.get(8)?;
+        if !is_run_deck {
+            return Ok(Some(deck_row(row, 0)?));
+        }
+    }
+    Ok(None)
 }
 
 /// `last_played_deck`'s query. The CROSS JOIN keeps the matches outside and
 /// the unary `+` keeps the account and deck indexes out, so SQLite walks
-/// `matches_started_at` newest first and stops at the first match with a
-/// deck, instead of sorting every match that has one (9 ms at 30,000
-/// matches).
+/// `matches_started_at` newest first and the caller stops at the first
+/// match with a deck, instead of sorting every match that has one (9 ms at
+/// 30,000 matches). The run deck check is a column, not a WHERE term: any
+/// term on `d` makes SQLite sort instead of walk.
 fn last_played_deck_sql() -> String {
     format!(
-        "SELECT {DECK_COLUMNS}
+        "SELECT {DECK_COLUMNS}, {mtgo_run}
          FROM listed_matches m CROSS JOIN deck_versions v
              JOIN decks d ON d.id = v.deck_id
              LEFT JOIN cards c ON c.catalog_id = d.cover_catalog_id
          WHERE v.id = m.deck_version_id AND +m.deck_version_id IS NOT NULL
            AND {mtgo}
-         ORDER BY m.started_at DESC, m.id DESC LIMIT 1",
+         ORDER BY m.started_at DESC, m.id DESC",
         mtgo = account_of_mtgo("+m.account_id"),
+        mtgo_run = crate::limited_decks::mtgo_run_deck_sql("d"),
     )
 }
 

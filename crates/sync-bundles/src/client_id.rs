@@ -27,10 +27,24 @@ pub fn league_client_id(token: &str, started_at_ms: i64) -> String {
     format!("{token}_{}", started.format("%Y%m%dT%H%M%SZ"))
 }
 
+/// The client id of a draft run (a draft with no `leagues` row): `draft_`
+/// and the draft's token.
+pub fn draft_run_client_id(draft_token: &str) -> String {
+    deck_client_id(&format!("draft_{draft_token}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn draft_run_client_ids_are_draft_and_the_token() {
+        assert_eq!(
+            draft_run_client_id("791bacca-caea-4d88-b6c7-3bc067d412c2"),
+            "draft_791bacca-caea-4d88-b6c7-3bc067d412c2"
+        );
+    }
 
     fn golden() -> Value {
         serde_json::from_str(include_str!(

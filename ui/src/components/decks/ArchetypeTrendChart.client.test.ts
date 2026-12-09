@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { DeckTrendView, PeerDayView } from '@/bindings'
+import { dragAcross, hoverAt, scrubRect } from '@/components/charts/chartScrubTesting'
 import { findAll, mountFake, textOf, type FakeNode } from '@/replay/replayTestHarness'
 
 // The fake renderer has no layout, so the chart would never get a width and never draw its svg.
-vi.mock('@vueuse/core', async () => {
+vi.mock('@vueuse/core', async (importOriginal) => {
   const { ref } = await import('vue')
-  return { useElementSize: () => ({ width: ref(600), height: ref(400) }) }
+  return { ...(await importOriginal<object>()), useElementSize: () => ({ width: ref(600), height: ref(400) }) }
 })
 
 const { default: ArchetypeTrendChart } = await import('./ArchetypeTrendChart.vue')
@@ -82,8 +83,7 @@ describe('the archetype trend chart', () => {
   it('shows a day with its own win rate, its record and the trend on hover', async () => {
     stubStorage(null)
     const mounted = mountFake(ArchetypeTrendChart, { overall, decks })
-    const plot = findAll(mounted.root, (node) => node.tag === 'rect' && node.props.fill === 'transparent')[0]
-    ;(plot.props.onMousemove as (event: unknown) => void)({ currentTarget: plot, clientX: 560 })
+    hoverAt(scrubRect(mounted.root), 560)
     await mounted.settle()
     const text = textOf(mounted.root)
     expect(text).toContain('67% win rate')
@@ -182,6 +182,36 @@ describe('the archetype trend chart', () => {
     mounted.setProps({ decks: [deck(2, 'Burn B', 1, 1), deck(3, 'Burn C', 0, 2)] })
     await mounted.settle()
     expect(strokes(mounted.root)).toEqual(before.slice(1))
+  })
+
+  it('dragging across days sums up the archetype in Overall', async () => {
+    stubStorage(null)
+    const mounted = mountFake(ArchetypeTrendChart, { overall, decks })
+    dragAcross(scrubRect(mounted.root), 0, 1000)
+    await mounted.settle()
+    const range = findAll(mounted.root, (node) => node.props['data-range-tooltip'] !== undefined)
+    expect(range).toHaveLength(1)
+    const text = textOf(range[0])
+    expect(text).toContain('11 matches')
+    expect(text).toContain('55% win rate')
+    expect(text).toContain('6-5')
+    expect(text).toContain('Trend')
+  })
+
+  it('dragging in Per deck lists each deck with matches in the range', async () => {
+    stubStorage('decks')
+    const mounted = mountFake(ArchetypeTrendChart, { overall, decks })
+    await mounted.settle()
+    dragAcross(scrubRect(mounted.root), 0, 1000)
+    await mounted.settle()
+    const range = findAll(mounted.root, (node) => node.props['data-range-tooltip'] !== undefined)
+    expect(range).toHaveLength(1)
+    const text = textOf(range[0])
+    expect(text).toContain('6-5')
+    expect(text).not.toContain('Trend')
+    expect(text).toContain('Burn A')
+    expect(text).toContain('3-1')
+    expect(text).toContain('Burn C')
   })
 
   it('says so when no deck has a match in the timeframe', () => {

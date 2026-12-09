@@ -2,30 +2,32 @@
 import { useElementSize } from '@vueuse/core'
 import { computed, ref, watch } from 'vue'
 import type { DayView, PeerChartView } from '@/bindings'
+import ChartRangeTooltip from '@/components/charts/ChartRangeTooltip.vue'
+import ChartScrubLayer from '@/components/charts/ChartScrubLayer.vue'
+import ChartTooltip from '@/components/charts/ChartTooltip.vue'
+import ChartTooltipDecks from '@/components/charts/ChartTooltipDecks.vue'
+import ChartTooltipRow from '@/components/charts/ChartTooltipRow.vue'
+import { useChartScrub } from '@/composables/useChartScrub'
 import {
   bucketLabel,
   chartBucketDays,
   chartPoints,
+  chartRangeSummary,
   dayTickLabel,
   dayTicks,
-  deckRecord,
-  dotRadius,
   letterRecord,
   linearScale,
   linePath,
-  nearestIndex,
   niceTicks,
   peerLabel,
   peerTrend,
   pointMatches,
   sessionLine,
-  tooltipDecks,
   type ChartPoint,
   type DeckRow,
 } from '@/lib/charts'
 import ChartModeToggle from './ChartModeToggle.vue'
 import { readStored, writeStored } from '@/lib/browserStorage'
-import { winRateTextClass } from '@/lib/matchups'
 import { dayToUtcMs } from '@/lib/timeframes'
 
 const props = withDefaults(
@@ -123,20 +125,13 @@ const sessions = computed(() =>
   ),
 )
 
-// ---- Crosshair and tooltip ------------------------------------------------------
+// ---- Hover and range ------------------------------------------------------------
 
-const hovered = ref<number | null>(null)
-
-function onMove(event: MouseEvent) {
-  // Measure from the svg, not the hover rect: the points' x is in svg space.
-  const target = event.currentTarget as SVGGraphicsElement
-  const box = (target.ownerSVGElement ?? target).getBoundingClientRect()
-  const index = nearestIndex(xs.value, event.clientX - box.left)
-  hovered.value = index < 0 ? null : index
-}
+const plot = computed(() => ({ left, top, right: right.value, bottom: bottom.value }))
+const scrub = useChartScrub({ xs, width, top, resetOn: [mode, () => props.data] })
+const { hovered, hoveredX, range, tooltipStyle } = scrub
 
 const hoveredPoint = computed(() => (hovered.value === null ? null : (points.value[hovered.value] ?? null)))
-const hoveredX = computed(() => (hovered.value === null ? 0 : xs.value[hovered.value]))
 
 /** Dots on each line at the hovered point; none where a line has no value. */
 const hoveredDots = computed(() => {
@@ -181,17 +176,13 @@ const tooltip = computed(() => {
 })
 
 /** The decks played in the hovered bucket, for the win rate tooltip; empty when none are known. */
-const deckLines = computed(() => {
-  const point = hoveredPoint.value
-  return point && mode.value === 'winrate' ? tooltipDecks(point.decks) : { rows: [], more: null }
-})
+const hoveredDecks = computed<DeckRow[]>(() => (hoveredPoint.value && mode.value === 'winrate' ? hoveredPoint.value.decks : []))
 
-/** The tooltip sits right of the crosshair, or left of it past the middle, and never wider than the room on its side. */
-const tooltipStyle = computed(() =>
-  hoveredX.value > width.value / 2
-    ? { right: `${width.value - hoveredX.value + 12}px`, top: `${top}px`, maxWidth: `${Math.max(0, hoveredX.value - 12)}px` }
-    : { left: `${hoveredX.value + 12}px`, top: `${top}px`, maxWidth: `${Math.max(0, width.value - hoveredX.value - 12)}px` },
-)
+/** The selected buckets summed up; the trend only in the win rate mode, which draws it. */
+const rangeTip = computed(() => {
+  const summary = range.value ? chartRangeSummary(points.value, range.value) : null
+  return summary && mode.value === 'counts' ? { ...summary, trend: null } : summary
+})
 </script>
 
 <template>
@@ -277,53 +268,24 @@ const tooltipStyle = computed(() =>
           <path :d="trendPath" fill="none" stroke-width="2.5" class="stroke-chart-indigo" stroke-linejoin="round" />
         </template>
 
-        <!-- Crosshair -->
-        <g v-if="hoveredPoint" class="pointer-events-none">
-          <line :x1="hoveredX" :x2="hoveredX" :y1="top" :y2="bottom" class="chart-crosshair" />
+        <ChartScrubLayer :scrub="scrub" :plot="plot" />
+        <g v-if="hoveredX !== null" class="pointer-events-none">
           <circle v-for="(dot, i) in hoveredDots" :key="i" :cx="hoveredX" :cy="dot.y" r="4" :class="dot.class" />
         </g>
-
-        <rect
-          :x="left"
-          :y="top"
-          :width="Math.max(0, right - left)"
-          :height="bottom - top"
-          fill="transparent"
-          @mousemove="onMove"
-          @mouseleave="hovered = null"
-        />
       </svg>
 
-      <div
-        v-if="tooltip"
-        class="pointer-events-none absolute z-10 min-w-36 rounded-lg border border-border bg-popover px-3 py-2 leading-normal text-popover-foreground shadow-md"
-        :style="tooltipStyle"
-      >
-        <div class="text-[11px] opacity-60">{{ tooltip.heading }}</div>
+      <ChartRangeTooltip v-if="rangeTip" :summary="rangeTip" :style="tooltipStyle" />
+      <ChartTooltip v-else-if="tooltip" :heading="tooltip.heading" class="min-w-36" :style="tooltipStyle">
         <div class="text-sm font-semibold">{{ tooltip.title }}</div>
         <div v-if="tooltip.detail" class="text-xs opacity-80">{{ tooltip.detail }}</div>
-        <div v-if="'trend' in tooltip && tooltip.trend" class="mt-1.5 flex items-center justify-between gap-3 text-xs">
-          <span>{{ tooltip.trend.label }}</span>
+        <ChartTooltipRow v-if="'trend' in tooltip && tooltip.trend" :label="tooltip.trend.label" class="mt-1.5">
           <span class="font-semibold">{{ tooltip.trend.rate }}</span>
-        </div>
-        <div v-if="'peer' in tooltip && tooltip.peer" class="mt-1 flex items-center justify-between gap-3 text-xs">
-          <span>{{ tooltip.peer.label }}</span>
+        </ChartTooltipRow>
+        <ChartTooltipRow v-if="'peer' in tooltip && tooltip.peer" :label="tooltip.peer.label" class="mt-1">
           <span class="font-semibold">{{ tooltip.peer.rate }}</span>
-        </div>
-        <div v-if="deckLines.rows.length" class="mt-2 border-t border-border pt-2 text-xs">
-          <div
-            v-for="deck in [...deckLines.rows, ...(deckLines.more ? [deckLines.more] : [])]"
-            :key="deck.key"
-            class="flex items-baseline justify-between gap-3"
-          >
-            <span class="min-w-0 max-w-32 truncate" :class="{ 'opacity-60': deck.key === 'more' }">{{ deck.name }}</span>
-            <span class="flex shrink-0 items-baseline gap-2">
-              <span class="opacity-80">{{ deckRecord(deck) }}</span>
-              <span class="w-9 text-right font-semibold tabular-nums" :class="winRateTextClass(deck.rate)">{{ deck.rate }}%</span>
-            </span>
-          </div>
-        </div>
-      </div>
+        </ChartTooltipRow>
+        <ChartTooltipDecks :decks="hoveredDecks" />
+      </ChartTooltip>
     </div>
   </div>
 </template>
@@ -342,10 +304,5 @@ const tooltipStyle = computed(() =>
 
 .peer-legend-dash {
   border-top: 2px dashed var(--color-muted-foreground);
-}
-
-.chart-crosshair {
-  stroke: var(--color-muted-foreground);
-  stroke-opacity: 0.5;
 }
 </style>

@@ -17,6 +17,7 @@ export const whatsNewEntries: WhatsNewEntry[] = [
   { version: '1.2', component: defineAsyncComponent(() => import('./1.2.vue')) },
   { version: '1.3', component: defineAsyncComponent(() => import('./1.3.vue')) },
   { version: '1.4', component: defineAsyncComponent(() => import('./1.4.vue')) },
+  { version: '1.5', component: defineAsyncComponent(() => import('./1.5.vue')) },
 ]
 
 /** The `major.minor` of a version, read as the app reads it (`whats_new::major_minor`). */

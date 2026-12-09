@@ -90,8 +90,9 @@ pub fn tournaments_to_name(conn: &Connection, limit: u32) -> Result<Vec<i64>, St
 
 /// The matches 0.x would report (`scopeSubmittable` and
 /// `SubmitMatchToApi`'s guards), at most `?1`, in start order: complete,
-/// with a deck version, not manual, not limited (format null or not `D%`),
-/// no `match_report` outbox row yet, ended at least `SEND_HOLD_MS` ago
+/// with a deck version, not manual, not limited (format null or not `D%`,
+/// and not on a limited deck: an MTGO limited run's `limited:` deck, draft
+/// sync spec section A), no `match_report` outbox row yet, ended at least `SEND_HOLD_MS` ago
 /// (`?2` is `held_until(now)`), and an archetype on the player seat
 /// (`lp`, `pa`). The opponent seat (`lo`, `oa`) is optional. Read with each
 /// seat's uuid and source.
@@ -104,6 +105,10 @@ const REPORT_CANDIDATES_SQL: &str = "SELECT m.id, pa.uuid, pa.source, oa.uuid, o
      JOIN accounts ac ON ac.id = m.account_id AND ac.platform = 'mtgo'
      WHERE m.state = 'complete' AND m.deck_version_id IS NOT NULL AND m.source <> 'manual'
        AND (m.format IS NULL OR m.format NOT LIKE 'D%')
+       AND NOT EXISTS (
+           SELECT 1 FROM deck_versions lv JOIN decks ld ON ld.id = lv.deck_id
+           WHERE lv.id = m.deck_version_id
+             AND (ld.format = 'Limited' OR ld.mtgo_id LIKE 'limited:%'))
        AND COALESCE(m.ended_at, m.last_activity_at) <= ?2
        AND NOT EXISTS (
            SELECT 1 FROM outbox o WHERE o.kind = 'match_report' AND o.subject = m.token)
@@ -121,6 +126,10 @@ const PENDING_REPORTS_SQL: &str = "SELECT COUNT(*)
      JOIN accounts ac ON ac.id = m.account_id AND ac.platform = 'mtgo'
      WHERE m.state = 'complete' AND m.deck_version_id IS NOT NULL AND m.source <> 'manual'
        AND (m.format IS NULL OR m.format NOT LIKE 'D%')
+       AND NOT EXISTS (
+           SELECT 1 FROM deck_versions lv JOIN decks ld ON ld.id = lv.deck_id
+           WHERE lv.id = m.deck_version_id
+             AND (ld.format = 'Limited' OR ld.mtgo_id LIKE 'limited:%'))
        AND COALESCE(m.ended_at, m.last_activity_at) <= ?1
        AND NOT EXISTS (
            SELECT 1 FROM outbox o WHERE o.kind = 'match_report' AND o.subject = m.token)";
@@ -361,8 +370,8 @@ fn card_counts(conn: &Connection, sql: &str, game_id: i64) -> Result<Vec<(u32, i
 
 /// The games 0.x would queue card stats for (`EnqueueCardStats`), at most
 /// `?1`, in game id order: decided (won or lost), with an MTGO game id (the
-/// subject needs it) and local cards, of a complete, deck-linked,
-/// non-manual match that ended at least `SEND_HOLD_MS` ago (`?2` is
+/// subject needs it) and local cards, of a complete, deck-linked (never a
+/// limited deck: an MTGO limited run's `limited:` deck), non-manual match that ended at least `SEND_HOLD_MS` ago (`?2` is
 /// `held_until(now)`) with an archetype on the player's seat, and no
 /// `card_stats` outbox row yet. Read with both seats' uuids (the
 /// opponent's null when that seat has no row).
@@ -385,6 +394,10 @@ pub const CARD_STATS_CANDIDATES_SQL: &str = "SELECT g.id, m.token, g.mtgo_game_i
      LEFT JOIN archetypes oa ON oa.id = lo.archetype_id
      WHERE g.result IN ('win', 'loss') AND g.mtgo_game_id IS NOT NULL
        AND m.state = 'complete' AND m.deck_version_id IS NOT NULL AND m.source <> 'manual'
+       AND NOT EXISTS (
+           SELECT 1 FROM deck_versions lv JOIN decks ld ON ld.id = lv.deck_id
+           WHERE lv.id = m.deck_version_id
+             AND (ld.format = 'Limited' OR ld.mtgo_id LIKE 'limited:%'))
        AND COALESCE(m.ended_at, m.last_activity_at) <= ?2
        AND EXISTS (SELECT 1 FROM game_cards c WHERE c.game_id = g.id AND c.side = 'local')
        AND NOT EXISTS (

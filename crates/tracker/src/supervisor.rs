@@ -4161,7 +4161,7 @@ mod tests {
         let data = ImportedLimited {
             drafts: Vec::new(),
             decks: vec![store::import_limited::LegacyLimitedDeck {
-                league_id: 404,
+                league_id: Some(404),
                 match_token: "Q-match".to_string(),
                 mtgo_match_id: None,
                 cards: Vec::new(),

@@ -67,7 +67,8 @@ impl From<&GapKind> for GapKindView {
 }
 
 /// One rank reading.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+// Not `Eq` (nor the views holding it): the Mythic percentile is a float.
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RankPointView {
     #[specta(type = specta_typescript::Number)]
@@ -77,6 +78,12 @@ pub struct RankPointView {
     pub steps: i32,
     pub label: String,
     pub mythic: bool,
+    /// A Mythic reading's percentile (`Mythic 94.6%`), which places it
+    /// inside the chart's Mythic row; `None` below Mythic.
+    pub mythic_percentile: Option<f64>,
+    /// A Mythic reading's leaderboard place (`Mythic #12`), drawn at the top
+    /// of the Mythic row; `None` below Mythic.
+    pub mythic_placement: Option<u32>,
 }
 
 /// The stretch between points `from` and `to`.
@@ -116,7 +123,7 @@ pub struct RankMatchView {
 
 /// One ladder's line in the newest season the account has readings of.
 /// `matches` is in log order: by gap, then the pending ones.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RankLineView {
     pub ladder: LadderView,
@@ -148,7 +155,7 @@ pub struct DeckClimbView {
 
 /// An Arena deck's rank (`deck_rank`): the account's constructed line with
 /// the deck's gaps and matches marked, and the deck's climb this season.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct DeckRankView {
     pub line: RankLineView,
@@ -333,11 +340,14 @@ fn line_view(built: &Built, deck_id: Option<i64>) -> RankLineView {
     let deck: HashSet<String> = deck_tokens(built, deck_id, None).into_iter().collect();
     let mut points = Vec::new();
     for point in &built.line.points {
+        let mythic = point.class == "Mythic";
         points.push(RankPointView {
             at_ms: point.at_ms,
             steps: rank_steps(&point.class, point.level, point.step).unwrap_or(0),
             label: rank_label(point),
-            mythic: point.class == "Mythic",
+            mythic,
+            mythic_percentile: point.mythic_percentile.filter(|_| mythic),
+            mythic_placement: point.mythic_placement.filter(|_| mythic),
         });
     }
     let mut gaps = Vec::new();
@@ -779,6 +789,46 @@ pub(crate) mod tests {
 
     fn kinds(line: &RankLineView) -> Vec<GapKindView> {
         line.gaps.iter().map(|g| g.kind).collect()
+    }
+
+    /// A Mythic reading of `account` with its percentile or placement.
+    fn observe_mythic(
+        conn: &Connection,
+        account: i64,
+        offset: i64,
+        percentile: Option<f64>,
+        placement: Option<u32>,
+    ) {
+        log_file(conn);
+        conn.execute(
+            "INSERT INTO arena_rank_observations (account_id, ladder, season, observed_at, class,
+                 level, step, matches_won, matches_lost, mythic_percentile, mythic_placement,
+                 arena_log_file_id, byte_offset)
+             VALUES (?1, 'constructed', 95, ?2, 'Mythic', 1, 0, 0, 0, ?3, ?4, 1, ?5)",
+            store::params![account, offset * 1000, percentile, placement, offset],
+        )
+        .expect("mythic observation");
+    }
+
+    #[test]
+    fn mythic_readings_carry_their_percentile_and_placement() {
+        let (_dir, conn) = db("rank-mythic-numbers");
+        let account = arena_account(&conn);
+        observe(&conn, account, "constructed", 100, "Diamond", 1, 5, 0, 0);
+        observe_mythic(&conn, account, 200, Some(94.6), None);
+        observe_mythic(&conn, account, 300, None, Some(12));
+        let line = rank_line_view(&conn, account, LadderView::Constructed, None)
+            .expect("read")
+            .expect("a line");
+        assert_eq!(
+            labels(&line),
+            vec!["Diamond 1", "Mythic 94.6%", "Mythic #12"]
+        );
+        let percentiles: Vec<Option<f64>> =
+            line.points.iter().map(|p| p.mythic_percentile).collect();
+        assert_eq!(percentiles, vec![None, Some(94.6), None]);
+        let placements: Vec<Option<u32>> = line.points.iter().map(|p| p.mythic_placement).collect();
+        assert_eq!(placements, vec![None, None, Some(12)]);
     }
 
     #[test]

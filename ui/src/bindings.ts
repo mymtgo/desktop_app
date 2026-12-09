@@ -5817,6 +5817,16 @@ export type RankPointView = {
 	steps: number,
 	label: string,
 	mythic: boolean,
+	/**
+	 *  A Mythic reading's percentile (`Mythic 94.6%`), which places it
+	 *  inside the chart's Mythic row; `None` below Mythic.
+	 */
+	mythicPercentile: number | null,
+	/**
+	 *  A Mythic reading's leaderboard place (`Mythic #12`), drawn at the top
+	 *  of the Mythic row; `None` below Mythic.
+	 */
+	mythicPlacement: number | null,
 };
 
 /**

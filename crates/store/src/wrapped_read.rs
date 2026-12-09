@@ -37,6 +37,7 @@ use crate::deck_pages::{header_sql, summary_row, with_commander_cover};
 use crate::decks::{CardRow, card_infos, versions_of};
 use crate::league_sync::LeagueOwner;
 use crate::leagues::{LeagueMatchRow, RunFilter, card_facts, stored_limited_runs, stored_runs};
+use crate::limited_decks::mtgo_run_deck_sql;
 use crate::names::game_won;
 
 /// The first year MyMTGO Wrapped exists.
@@ -106,19 +107,27 @@ pub fn wrapped_input(
 
 /// The counted matches of `?1` to `?2` (half-open), oldest first: listed,
 /// complete, outcome known or drawn, any account, any source. With the
-/// deck (through the version), the opponent seat's archetype, the
+/// deck (through the version; none for an MTGO limited run's `limited:`
+/// deck, as before those runs had one), the opponent seat's archetype, the
 /// imported game counts and how many game rows the match has.
-const COUNTED_MATCHES: &str = "
-SELECT m.id, m.started_at, m.ended_at, m.format, v.deck_id, m.outcome, ma.archetype_id,
+fn counted_matches_sql() -> String {
+    format!(
+        "
+SELECT m.id, m.started_at, m.ended_at, m.format,
+       CASE WHEN {mtgo_run} THEN NULL ELSE v.deck_id END, m.outcome, ma.archetype_id,
        m.games_won_imported, m.games_lost_imported
 FROM listed_matches m
 LEFT JOIN deck_versions v ON v.id = m.deck_version_id
+LEFT JOIN decks d ON d.id = v.deck_id
 LEFT JOIN match_archetypes ma ON ma.match_id = m.id AND ma.is_opponent = 1
 WHERE m.state = 'complete' AND m.outcome IN ('win', 'loss', 'draw')
   AND m.started_at >= ?1 AND m.started_at < ?2
-ORDER BY m.started_at, m.id";
+ORDER BY m.started_at, m.id",
+        mtgo_run = mtgo_run_deck_sql("d")
+    )
+}
 
-/// The games of the counted matches (`COUNTED_MATCHES`), in game order.
+/// The games of the counted matches (`counted_matches_sql`), in game order.
 const COUNTED_GAMES: &str = "
 SELECT g.match_id, g.result, g.on_play, g.local_mulligans, g.turn_count
 FROM listed_matches m
@@ -151,7 +160,7 @@ fn counted_matches(conn: &Connection, window: YearWindow) -> Result<Vec<InputMat
     }
 
     let mut matches = Vec::new();
-    let mut stmt = conn.prepare_cached(COUNTED_MATCHES)?;
+    let mut stmt = conn.prepare_cached(&counted_matches_sql())?;
     let mut rows = stmt.query(params![window.start_ms, window.end_ms])?;
     while let Some(row) = rows.next()? {
         let match_id: i64 = row.get(0)?;

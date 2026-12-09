@@ -1258,20 +1258,28 @@ impl Engine {
         );
         let pulled = matches!(edit, SyncEdit::PulledDeck { .. });
         // A pulled match counts in the deck, league and dashboard pages; a
-        // pulled league, draft or registered deck in the league pages.
+        // pulled league, draft or registered deck in the league pages. A
+        // pulled `limited:` deck is a run's: the league sync links it to a
+        // pulled run that arrived before it (it never makes one for a pulled
+        // run itself).
         let pulled_match = match &edit {
             SyncEdit::PulledMatch { pulled, .. } => Some(pulled.imported.token.clone()),
             _ => None,
         };
-        let leagues = matches!(
-            edit,
-            SyncEdit::PulledMatch { .. }
-                | SyncEdit::PulledLeague { .. }
-                | SyncEdit::PulledArenaRun { .. }
-                | SyncEdit::ArenaRunsAfterPull { .. }
-                | SyncEdit::PulledSnapshots { .. }
-                | SyncEdit::Tombstones { .. }
+        let run_deck = matches!(
+            &edit,
+            SyncEdit::PulledDeck { deck, .. } if deck.mtgo_id.starts_with("limited:")
         );
+        let leagues = run_deck
+            || matches!(
+                edit,
+                SyncEdit::PulledMatch { .. }
+                    | SyncEdit::PulledLeague { .. }
+                    | SyncEdit::PulledArenaRun { .. }
+                    | SyncEdit::ArenaRunsAfterPull { .. }
+                    | SyncEdit::PulledSnapshots { .. }
+                    | SyncEdit::Tombstones { .. }
+            );
         let tombstones = matches!(edit, SyncEdit::Tombstones { .. });
         self.send_batch()?;
         let changed = self.writer.edit_sync(edit)?;

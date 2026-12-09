@@ -412,18 +412,20 @@ pub struct HistoryDeckVersion {
     pub format: String,
     /// The deck's account; `None` for a deck no account has adopted yet.
     pub account_id: Option<i64>,
-    /// A Limited deck (format `Limited`, or a draft pool's `limited:` deck).
+    /// A Limited deck (format `Limited`, a draft pool's `limited:` deck, or a
+    /// saved draft deck).
     pub limited: bool,
 }
 
 /// Every deck version, archived decks included, newest first.
 pub fn history_deck_versions(conn: &Connection) -> Result<Vec<HistoryDeckVersion>, StoreError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT v.id, d.name, d.archived_at IS NOT NULL, v.modified_at, d.format, d.account_id,
-             d.format = 'Limited' OR d.mtgo_id LIKE 'limited:%'
+             {limited}
          FROM deck_versions v JOIN decks d ON d.id = v.deck_id
          ORDER BY v.modified_at DESC, v.id DESC",
-    )?;
+        limited = crate::draft_saves::limited_deck_sql("d")
+    ))?;
     let rows = stmt.query_map([], |row| {
         Ok(HistoryDeckVersion {
             id: row.get(0)?,

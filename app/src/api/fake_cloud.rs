@@ -41,6 +41,9 @@ pub struct CloudState {
     /// `platforms` and it drops an upload's `platform`, storing the row as
     /// MTGO.
     pub old_api: bool,
+    /// The account is on the free tier (the slot ledger says so); else
+    /// Supporter.
+    pub free: bool,
     stored: u64,
 }
 
@@ -112,7 +115,8 @@ fn answer(state: &mut CloudState, request: &Recorded) -> Reply {
     }
 }
 
-/// The deck slot ledger: unlimited, Supporter, every enabled deck.
+/// The deck slot ledger: unlimited, Supporter (or free), every enabled
+/// deck.
 fn ledger(state: &CloudState) -> Value {
     let decks: Vec<Value> = state
         .enabled
@@ -129,7 +133,7 @@ fn ledger(state: &CloudState) -> Value {
     json!({
         "limit": null,
         "used": state.enabled.len(),
-        "tier": "supporter",
+        "tier": if state.free { "free" } else { "supporter" },
         "decks": decks,
     })
 }

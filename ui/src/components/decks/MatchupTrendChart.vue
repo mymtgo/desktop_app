@@ -2,13 +2,18 @@
 import { useElementSize } from '@vueuse/core'
 import { computed, ref } from 'vue'
 import type { MatchHistoryView } from '@/bindings'
-import { letterRecord, linearScale, linePath, nearestIndex } from '@/lib/charts'
-import { trendPoints, trendTicks } from '@/lib/matchups'
+import ChartRangeTooltip from '@/components/charts/ChartRangeTooltip.vue'
+import ChartScrubLayer from '@/components/charts/ChartScrubLayer.vue'
+import ChartTooltip from '@/components/charts/ChartTooltip.vue'
+import { useChartScrub } from '@/composables/useChartScrub'
+import { letterRecord, linearScale, linePath } from '@/lib/charts'
+import { trendPoints, trendRangeSummary, trendTicks } from '@/lib/matchups'
 
 /**
  * The drawer's "Win Rate Trend" (0.x `MatchupTrendChart`): the running win
  * rate after each match, oldest to newest, a dot per match coloured by its
- * result, a dashed 50% line, and the match under the pointer.
+ * result, a dashed 50% line, and the match under the pointer. Dragging sums
+ * up the matches between.
  */
 const props = defineProps<{
   /** Newest first, as the drawer reads it. */
@@ -52,20 +57,12 @@ function outcomeLabel(outcome: string): string {
   return 'Unknown'
 }
 
-const hovered = ref<number | null>(null)
+const plot = computed(() => ({ left, top, right: right.value, bottom }))
+const scrub = useChartScrub({ xs, width, top: 0, resetOn: [() => props.history] })
+const { hovered, range, tooltipStyle } = scrub
+
 const hoveredPoint = computed(() => (hovered.value === null ? null : (points.value[hovered.value] ?? null)))
-
-function onMove(event: MouseEvent) {
-  const target = event.currentTarget as SVGGraphicsElement
-  const box = (target.ownerSVGElement ?? target).getBoundingClientRect()
-  const index = nearestIndex(xs.value, event.clientX - box.left)
-  hovered.value = index < 0 ? null : index
-}
-
-const tooltipStyle = computed(() => {
-  const at = hovered.value === null ? 0 : xs.value[hovered.value]
-  return at > width.value / 2 ? { right: `${width.value - at + 12}px`, top: '0px' } : { left: `${at + 12}px`, top: '0px' }
-})
+const rangeTip = computed(() => (range.value ? trendRangeSummary(points.value, range.value) : null))
 </script>
 
 <template>
@@ -99,23 +96,12 @@ const tooltipStyle = computed(() => {
           :r="hovered === index ? 4.5 : 3.5"
           :class="dotClass(point.outcome)"
         />
-        <rect
-          :x="left"
-          :y="top"
-          :width="Math.max(0, right - left)"
-          :height="bottom - top"
-          fill="transparent"
-          @mousemove="onMove"
-          @mouseleave="hovered = null"
-        />
+        <ChartScrubLayer :scrub="scrub" :plot="plot" />
       </svg>
 
-      <div
-        v-if="hoveredPoint"
-        class="pointer-events-none absolute z-10 min-w-44 rounded-lg border border-border bg-popover px-3 py-2 text-xs leading-normal text-popover-foreground shadow-md"
-        :style="tooltipStyle"
-      >
-        <div class="text-[11px] opacity-60">{{ hoveredPoint.dateLabel }}</div>
+      <ChartRangeTooltip v-if="rangeTip" :summary="rangeTip" trend-label="Running win rate" :style="tooltipStyle" />
+
+      <ChartTooltip v-else-if="hoveredPoint" :heading="hoveredPoint.dateLabel" class="min-w-44 text-xs" :style="tooltipStyle">
         <div class="mt-1 flex items-center justify-between gap-4">
           <span class="flex items-center gap-1.5">
             <span class="size-2 rounded-full" :class="dotBackground(hoveredPoint.outcome)" />
@@ -127,7 +113,7 @@ const tooltipStyle = computed(() => {
           After this match: <strong>{{ hoveredPoint.cumRate }}%</strong>
           ({{ letterRecord(hoveredPoint.cumWins, hoveredPoint.cumLosses, hoveredPoint.cumDraws) }})
         </div>
-      </div>
+      </ChartTooltip>
     </div>
   </div>
 </template>

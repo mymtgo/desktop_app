@@ -61,6 +61,45 @@ pub struct SnapshotInput {
     pub match_token: Option<String>,
 }
 
+/// The tournament a draft run belongs to (an elimination or Swiss Draft).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TournamentRef {
+    pub mtgo_event_id: i64,
+    pub name: Option<String>,
+}
+
+/// A draft with no `leagues` row, synced as a league bundle with a
+/// top-level `draft_run` key. `tournament` is `None` for an unlinked draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftRun {
+    pub tournament: Option<TournamentRef>,
+}
+
+fn draft_run_section(run: &DraftRun) -> Value {
+    let tournament = match &run.tournament {
+        Some(tournament) => json!({
+            "mtgo_event_id": tournament.mtgo_event_id,
+            "name": tournament.name,
+        }),
+        None => Value::Null,
+    };
+    json!({ "tournament": tournament })
+}
+
+fn read_draft_run(bundle: &Value) -> Option<DraftRun> {
+    let run = bundle.get("draft_run").filter(|run| run.is_object())?;
+    let tournament = run
+        .get("tournament")
+        .filter(|tournament| tournament.is_object())
+        .and_then(|tournament| {
+            Some(TournamentRef {
+                mtgo_event_id: int(&tournament["mtgo_event_id"])?,
+                name: text(&tournament["name"]),
+            })
+        });
+    Some(DraftRun { tournament })
+}
+
 /// What a league bundle is built from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LeagueBundleInput {
@@ -95,6 +134,8 @@ pub struct LeagueBundleInput {
     pub user_dropped_at_ms: Option<i64>,
     /// `leagues.edited_at`: the player's last edit (unix ms).
     pub edited_at_ms: Option<i64>,
+    /// A draft outside a league: the bundle carries `draft_run`.
+    pub draft_run: Option<DraftRun>,
 }
 
 fn datetime(ms: Option<i64>) -> Value {
@@ -250,6 +291,9 @@ pub fn league_bundle(input: &LeagueBundleInput, carry: Option<&Carry>) -> Value 
     });
     add_player_fields(&mut bundle["league"], input);
     add_platform(&mut bundle, input.platform);
+    if let (Some(run), Some(fields)) = (&input.draft_run, bundle.as_object_mut()) {
+        fields.insert("draft_run".to_string(), draft_run_section(run));
+    }
     if let Some(carry) = carry {
         carry.apply(&mut bundle);
     }
@@ -417,6 +461,7 @@ pub fn read_league_bundle(bundle: &Value) -> Result<(LeagueBundleInput, Carry), 
         user_state: player.user_state,
         user_dropped_at_ms: player.user_dropped_at_ms,
         edited_at_ms: player.edited_at_ms,
+        draft_run: read_draft_run(bundle),
     };
     Ok((input, Carry::from_bundle(bundle, LEAGUE_CARRY)))
 }
@@ -743,6 +788,7 @@ mod tests {
             user_state: None,
             user_dropped_at_ms: None,
             edited_at_ms: None,
+            draft_run: None,
         }
     }
 
@@ -851,7 +897,39 @@ mod tests {
         );
     }
 
-    // 0.x "carries the deck client id on the league sidecar".
+    #[test]
+    fn a_linked_draft_run_round_trips() {
+        let mut input = sample();
+        input.draft_run = Some(DraftRun {
+            tournament: Some(TournamentRef {
+                mtgo_event_id: 9001,
+                name: Some("Qcube Swiss Draft".to_string()),
+            }),
+        });
+        let bundle = league_bundle(&input, None);
+        assert_eq!(bundle["draft_run"]["tournament"]["mtgo_event_id"], 9001);
+        let (read, _) = read_league_bundle(&bundle).expect("reads");
+        assert_eq!(read, input);
+    }
+
+    #[test]
+    fn an_unlinked_draft_run_round_trips() {
+        let mut input = sample();
+        input.draft_run = Some(DraftRun { tournament: None });
+        let bundle = league_bundle(&input, None);
+        assert!(bundle["draft_run"]["tournament"].is_null());
+        let (read, _) = read_league_bundle(&bundle).expect("reads");
+        assert_eq!(read, input);
+    }
+
+    #[test]
+    fn a_league_without_a_draft_run_has_no_key() {
+        let bundle = league_bundle(&sample(), None);
+        assert!(bundle.get("draft_run").is_none());
+        let (read, _) = read_league_bundle(&bundle).expect("reads");
+        assert_eq!(read.draft_run, None);
+    }
+
     #[test]
     fn mtgo_league_has_no_platform_key_and_an_endstep_one_carries_it() {
         let bundle = league_bundle(&sample(), None);
@@ -864,6 +942,7 @@ mod tests {
         assert_eq!(league_sidecar(&bundle)["platform"], json!("endstep"));
     }
 
+    // 0.x "carries the deck client id on the league sidecar".
     #[test]
     fn carries_the_deck_client_id_on_the_league_sidecar() {
         let mut input = sample();
@@ -983,6 +1062,7 @@ mod tests {
             user_state: text(&input["user_state"]),
             user_dropped_at_ms: int(&input["user_dropped_at_ms"]),
             edited_at_ms: int(&input["edited_at_ms"]),
+            draft_run: None,
         })
     }
 

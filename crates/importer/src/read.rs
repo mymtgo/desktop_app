@@ -348,9 +348,10 @@ fn drop_not_account_limited(
         .retain(|draft| !draft.league_id.is_some_and(|id| dropped.contains(&id)));
     let left_out = before - read.data.drafts.len();
     read.drafts_not_account += u32::try_from(left_out).unwrap_or(u32::MAX);
-    read.data
-        .decks
-        .retain(|deck| !dropped.contains(&deck.league_id) && !tokens.contains(&deck.match_token));
+    read.data.decks.retain(|deck| {
+        !deck.league_id.is_some_and(|id| dropped.contains(&id))
+            && !tokens.contains(&deck.match_token)
+    });
 }
 
 /// How long one read of the 0.x database may run before SQLite interrupts

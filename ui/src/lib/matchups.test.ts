@@ -16,6 +16,7 @@ import {
   sortMatchups,
   splitByData,
   winRateTextClass,
+  trendRangeSummary,
 } from './matchups'
 
 function matchup(name: string, overrides: Partial<MatchupView> = {}): MatchupView {
@@ -156,6 +157,20 @@ describe('the drawer trend (0.x MatchupTrendChart)', () => {
       [2, 'Mar 4', 33],
     ])
     expect(points[2]).toMatchObject({ cumWins: 1, cumLosses: 1, cumDraws: 1, outcome: 'win' })
+  })
+
+  it('sums a range of matches with the running win rate before and after it', () => {
+    // Oldest first: loss, win, draw, win.
+    const points = trendPoints([history('win', 'Mar 4'), history('draw', 'Mar 3'), history('win', 'Mar 2'), history('loss', 'Mar 1')])
+    const summary = trendRangeSummary(points, { from: 1, to: 3 })
+    expect(summary).toEqual({
+      heading: 'Mar 2 \u2013 Mar 4 \u00b7 3 matches',
+      record: { wins: 2, losses: 0, draws: 1, rate: 67 },
+      trend: { text: '0% \u2192 50%', change: '+50 pts', direction: 'up' },
+      decks: [],
+    })
+    expect(trendRangeSummary(points, { from: 0, to: 1 })?.trend).toEqual({ text: '50%', change: null, direction: 'none' })
+    expect(trendRangeSummary(points, { from: 3, to: 9 })).toBeNull()
   })
 
   it('labels at most six matches, always the last', () => {

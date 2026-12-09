@@ -24,7 +24,7 @@ mymtgo-api.workspace = true
 overlay.workspace = true
 sync-bundles.workspace = true
 replay.workspace = true
-rusqlite = { workspace = true, features = ["hooks", "limits"] }
+rusqlite = { workspace = true, features = ["functions", "hooks", "limits"] }
 rusqlite_migration.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true

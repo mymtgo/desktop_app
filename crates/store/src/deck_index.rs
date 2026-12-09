@@ -17,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::StoreError;
 pub use crate::deck_pages::DeckArchetypeFilter;
 use crate::deck_pages::earlier_matches;
+use crate::draft_saves::limited_deck_sql;
 use crate::matchups::{MatchupRow, best_and_worst, matchup_spread};
 use crate::names::stored_outcome;
 use crate::platform::{Platform, deck_of_platform};
@@ -38,11 +39,12 @@ pub struct DeckScope {
 /// (1 hides archived decks) and `?4` (platform).
 fn scope_sql() -> String {
     format!(
-        "d.format <> 'Limited'
+        "NOT {limited}
   AND (?1 IS NULL OR d.account_id = ?1)
   AND {of_platform}
   AND (?2 IS NULL OR d.format = ?2)
   AND (?3 = 0 OR d.archived_at IS NULL)",
+        limited = limited_deck_sql("d"),
         of_platform = deck_of_platform("d", 4)
     )
 }
@@ -506,6 +508,43 @@ mod tests {
             format: Some("CMODERN".to_string()),
             ..everything()
         }
+    }
+
+    #[test]
+    fn a_saved_draft_deck_is_left_out_like_a_limited_deck() {
+        let (_dir, conn) = db("index-draft-save");
+        let qevent = deck(&conn, None, "CFREEFORM", None);
+        conn.execute(
+            "UPDATE decks SET name = '2026.12.06-Qevent-D-01' WHERE id = ?1",
+            [qevent],
+        )
+        .expect("name");
+        let qfreeform = deck(&conn, None, "CFREEFORM", None);
+        conn.execute(
+            "UPDATE decks SET name = 'Qfreeform' WHERE id = ?1",
+            [qfreeform],
+        )
+        .expect("name");
+
+        assert_eq!(unclassified_count(&conn, &everything()).expect("count"), 1);
+        let page = crate::deck_pages::deck_list(
+            &conn,
+            &DeckListFilter {
+                account_id: None,
+                platform: Platform::Mtgo,
+                format: None,
+                recent: false,
+                search: None,
+                hide_archived: true,
+                sort: DeckSort::LastPlayed,
+                page: 1,
+                per_page: 12,
+                archetype: None,
+            },
+        )
+        .expect("list");
+        let names: Vec<&str> = page.decks.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Qfreeform"]);
     }
 
     #[test]

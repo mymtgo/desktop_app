@@ -882,7 +882,7 @@ mod tests {
                      VALUES ('900', 'Qdeck', 'Modern', 0, 0, 'file')
                      ON CONFLICT (mtgo_id) DO NOTHING;
                  INSERT INTO deck_versions (deck_id, signature, modified_at)
-                     VALUES ((SELECT id FROM decks), 'cXNpZw==', 0)
+                     VALUES ((SELECT id FROM decks WHERE mtgo_id = '900'), 'cXNpZw==', 0)
                      ON CONFLICT (deck_id, signature) DO NOTHING;
                  INSERT INTO cards (catalog_id, oracle_id) VALUES (1001, 'q-oracle-1')
                      ON CONFLICT (catalog_id) DO NOTHING;
@@ -891,7 +891,9 @@ mod tests {
                      deck_version_id)
                      VALUES ({}, (SELECT id FROM accounts WHERE username = 'Qplayer'), 'imported', 'CMODERN', 'complete',
                          'win',
-                         {ENDED}, {ENDED}, {ENDED}, 1, 1, (SELECT id FROM deck_versions));
+                         {ENDED}, {ENDED}, {ENDED}, 1, 1,
+                         (SELECT v.id FROM deck_versions v JOIN decks d ON d.id = v.deck_id
+                          WHERE d.mtgo_id = '900'));
                  INSERT INTO games (match_id, mtgo_game_id, game_number, result, end_reason,
                      started_at)
                      VALUES (last_insert_rowid(), 901, 1, 'win', 'win', {ENDED});

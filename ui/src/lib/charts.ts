@@ -4,6 +4,7 @@
  * bucketing, session dots and trend (0.x `MatchHistoryChart.vue`).
  */
 import type { PeerChartView, PeerDayView } from '@/bindings'
+import type { ChartRange } from './chartScrub'
 import { customRangeDays, dayToUtcMs, utcMsToDay } from './timeframes'
 
 export type Scale = (value: number) => number
@@ -212,23 +213,10 @@ export function chartPoints(days: ChartDay[], bucketDays: number): ChartPoint[] 
 
   for (let index = 0; index < days.length; index += size) {
     const slice = days.slice(index, index + size)
-    let wins = 0
-    let losses = 0
-    let draws = 0
-    for (const day of slice) {
-      wins += day.wins
-      losses += day.losses
-      draws += day.draws
-    }
-
-    const total = wins + losses + draws
     points.push({
       date: slice[0].day,
       endDate: slice[slice.length - 1].day,
-      wins,
-      losses,
-      draws,
-      rate: total > 0 ? Math.round((wins / total) * 100) : null,
+      ...sumRecord(slice),
       trend: slice[slice.length - 1].trend,
       decks: sumDecks(slice),
     })
@@ -423,4 +411,113 @@ export function trendStyle(index: number): { colour: string; dash: string | null
     colour: TREND_COLOURS[slot % TREND_COLOURS.length],
     dash: TREND_DASHES[Math.floor(slot / TREND_COLOURS.length)],
   }
+}
+
+/** Which way a number moved, for its colour. */
+export type ChangeDirection = 'up' | 'down' | 'none'
+
+/** The direction of a change from `before` to `after`. */
+export function changeDirection(before: number, after: number): ChangeDirection {
+  if (after > before) return 'up'
+  if (after < before) return 'down'
+  return 'none'
+}
+
+/** A change's text colour: up green, down red, none muted. */
+export function changeTextClass(direction: ChangeDirection): string {
+  if (direction === 'up') return 'text-success'
+  if (direction === 'down') return 'text-destructive'
+  return 'opacity-70'
+}
+
+/** A count and its noun: "1 step", "3 steps", "12 matches". */
+export function countText(count: number, one: string, many: string): string {
+  return `${count} ${Math.abs(count) === 1 ? one : many}`
+}
+
+/** "12 matches", "1 match". */
+export function matchesText(count: number): string {
+  return countText(count, 'match', 'matches')
+}
+
+/** One label for a span: `4 Nov`, or `4 Nov – 17 Nov` when the ends differ. */
+export function spanText(start: string, end: string): string {
+  return start === end ? start : `${start} – ${end}`
+}
+
+/** A record and its win rate, draws counted as played; null without matches. */
+export type RangeRecord = { wins: number; losses: number; draws: number; rate: number | null }
+
+/** The records of several points summed. */
+export function sumRecord(points: { wins: number; losses: number; draws: number }[]): RangeRecord {
+  let wins = 0
+  let losses = 0
+  let draws = 0
+  for (const point of points) {
+    wins += point.wins
+    losses += point.losses
+    draws += point.draws
+  }
+  const total = wins + losses + draws
+  return { wins, losses, draws, rate: total > 0 ? Math.round((wins / total) * 100) : null }
+}
+
+/** The record of a list of match outcomes (`win`, `loss`, `draw`; anything else is not counted). */
+export function outcomeRecord(outcomes: string[]): RangeRecord {
+  return sumRecord(
+    outcomes.map((outcome) => ({
+      wins: outcome === 'win' ? 1 : 0,
+      losses: outcome === 'loss' ? 1 : 0,
+      draws: outcome === 'draw' ? 1 : 0,
+    })),
+  )
+}
+
+/** A win rate across a range: `52% → 58%` and the move, `+6 pts`; only the end without a start. */
+export type RateMove = { text: string; change: string | null; direction: ChangeDirection }
+
+export function rateMove(start: number | null, end: number): RateMove {
+  if (start === null) return { text: `${end}%`, change: null, direction: 'none' }
+  const delta = end - start
+  const change = delta === 0 ? 'No change' : `${delta > 0 ? '+' : ''}${delta} pts`
+  return { text: `${start}% \u2192 ${end}%`, change, direction: changeDirection(start, end) }
+}
+
+/** What a chart's tooltip says for a dragged range of points. */
+export type ChartRangeSummary = {
+  /** The range's dates and how many matches it holds. */
+  heading: string
+  record: RangeRecord
+  /** The trend going into the range (none for a range from the first point) and after it; null where there is none. */
+  trend: RateMove | null
+  /** The decks played in the range, most matches first (the home dashboard's points carry them). */
+  decks: DeckRow[]
+}
+
+/** The summary of `points` from `range.from` to `range.to`, both included. */
+export function chartRangeSummary(points: ChartPoint[], range: ChartRange): ChartRangeSummary | null {
+  const inRange = points.slice(range.from, range.to + 1)
+  const first = inRange[0]
+  const last = inRange[inRange.length - 1]
+  if (!first || !last) return null
+  const record = sumRecord(inRange)
+  const before = points[range.from - 1]?.trend ?? null
+  return {
+    heading: `${bucketLabel({ date: first.date, endDate: last.endDate })} \u00b7 ${matchesText(pointMatches(record))}`,
+    record,
+    trend: last.trend === null ? null : rateMove(before, last.trend),
+    decks: sumDecks(inRange),
+  }
+}
+
+/**
+ * One row per line (a deck's trend) with matches in the range: its record
+ * summed over the range, most matches first and ties by name.
+ */
+export function deckRangeRows(lines: { key: string; name: string; points: ChartPoint[] }[], range: ChartRange): DeckRow[] {
+  const days = lines.map((line) => {
+    const { wins, losses, draws } = sumRecord(line.points.slice(range.from, range.to + 1))
+    return { decks: [{ key: line.key, name: line.name, wins, losses, draws }] }
+  })
+  return sumDecks(days).filter((deck) => pointMatches(deck) > 0)
 }

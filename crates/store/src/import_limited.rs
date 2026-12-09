@@ -20,7 +20,8 @@
 //!   deck version when it has none) becomes the `imported` snapshot of its
 //!   v1 match: the live row when v1 tracked that match live, else the
 //!   imported one; the newest wins. One without an imported run, or whose
-//!   match v1 does not have, is left out.
+//!   match v1 does not have, is left out. A pulled draft run's deck has no
+//!   league and is placed by its match alone.
 //!
 //! A 0.x league id (a draft's or a registered deck's) names the imported
 //! run of that league in this 0.x database: `ImportedLimited::league_keys`
@@ -62,8 +63,10 @@ pub struct LegacyDraft {
 /// The deck MTGO registered for one 0.x limited match.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegacyLimitedDeck {
-    /// The 0.x league (an imported run's id).
-    pub league_id: i64,
+    /// The 0.x league (an imported run's id). `None` for a pulled draft run
+    /// (draft sync spec section C), which has no league: the deck is placed
+    /// by its match alone.
+    pub league_id: Option<i64>,
     pub match_token: String,
     pub mtgo_match_id: Option<i64>,
     pub cards: Vec<RegisteredCard>,
@@ -378,8 +381,19 @@ fn run_facts(tx: &Transaction, league_id: i64) -> Result<Option<RunFacts>, Store
         .optional()?)
 }
 
+/// The account of the draft's run deck `limited:<draft token>`: a pulled
+/// draft run's deck arrives before it, filed under its account.
+fn run_deck_account(tx: &Transaction, draft_token: &str) -> Result<Option<i64>, StoreError> {
+    Ok(tx
+        .prepare_cached("SELECT account_id FROM decks WHERE mtgo_id = 'limited:' || ?1")?
+        .query_row([draft_token], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
 /// What the v1 draft row should hold for this 0.x draft: its own facts, with
-/// the account, league event id and course id of its imported run.
+/// the account, league event id and course id of its imported run. With no
+/// run account, the account of its run deck, else the only account.
 fn wanted_draft_fields(
     tx: &Transaction,
     legacy: &LegacyDraft,
@@ -391,9 +405,13 @@ fn wanted_draft_fields(
         Some(league_id) => run_facts(tx, league_id)?,
         None => None,
     };
+    let account_id = match run.and_then(|(account, _, _)| account) {
+        Some(account_id) => Some(account_id),
+        None => run_deck_account(tx, &draft.token)?.or(only),
+    };
     Ok(DraftFields {
         draft_token: draft.token.clone(),
-        account_id: run.and_then(|(account, _, _)| account).or(only),
+        account_id,
         league_event_id: run.and_then(|(_, event_id, _)| event_id),
         mtgo_course_id: run.and_then(|(_, _, course_id)| course_id),
         mtgo_draft_id: signed(draft.draft_id),
@@ -455,7 +473,7 @@ fn import_draft(
     counts: &mut LimitedImportCounts,
 ) -> Result<(), StoreError> {
     let draft = &legacy.draft;
-    let wanted = wanted_draft_fields(tx, legacy, league, only)?;
+    let mut wanted = wanted_draft_fields(tx, legacy, league, only)?;
     let picks = wanted_picks(draft)?;
     let draft_id = match stored_draft(tx, &draft.token)? {
         Some(found) if found.source == "log" => {
@@ -471,7 +489,24 @@ fn import_draft(
             add_notes(tx, found.id, legacy, now_ms, counts)?;
             return Ok(());
         }
-        Some(found) => update_own_draft(tx, &found, legacy, &wanted, &picks, now_ms, counts)?,
+        Some(found) => {
+            // A pulled draft with no league keeps the account it holds: the
+            // league sync may have given it the account of its matches
+            // (`adopt_pulled_drafts`), which a re-pull must not undo. It
+            // keeps its league too: a draft run bundle (no league) pulled
+            // after the league bundle that took the draft in never takes it
+            // out again.
+            let pulled = found.imported_from.is_some_and(|id| id < 0) && legacy.legacy_id < 0;
+            if pulled && league.is_none() && found.fields.account_id.is_some() {
+                wanted.account_id = found.fields.account_id;
+            }
+            if pulled && league.is_none() && found.fields.imported_league_from.is_some() {
+                wanted.imported_league_from = found.fields.imported_league_from;
+                wanted.league_event_id = found.fields.league_event_id;
+                wanted.mtgo_course_id = found.fields.mtgo_course_id;
+            }
+            update_own_draft(tx, &found, legacy, &wanted, &picks, now_ms, counts)?
+        }
         None => {
             counts.drafts_added += 1;
             let imported_from = free_draft_id(tx, legacy.legacy_id)?;
@@ -734,12 +769,16 @@ fn newest_decks_by_match(
     let mut wanted: HashMap<i64, WantedDeck> = HashMap::new();
     let mut tokens: HashMap<i64, String> = HashMap::new();
     for deck in decks {
-        let run = match run_imported_from(tx, deck.league_id, league_keys)? {
-            Some(league) if run_facts(tx, league)?.is_some() => league,
-            _ => {
-                counts.decks_without_run += 1;
-                continue;
-            }
+        // A deck with no league ranks below any run's on a tie.
+        let run = match deck.league_id {
+            None => i64::MIN,
+            Some(league_id) => match run_imported_from(tx, league_id, league_keys)? {
+                Some(league) if run_facts(tx, league)?.is_some() => league,
+                _ => {
+                    counts.decks_without_run += 1;
+                    continue;
+                }
+            },
         };
         let token = match live_row_token(tx, &deck.match_token, deck.mtgo_match_id)? {
             Some(live) => live,
@@ -1349,21 +1388,21 @@ mod tests {
         .expect("live match");
         let decks = vec![
             LegacyLimitedDeck {
-                league_id: 29,
+                league_id: Some(29),
                 match_token: "q-0x-a".to_string(),
                 mtgo_match_id: Some(1),
                 cards: vec![card(100, 4_000_000, false), card(200, 0, true)],
                 captured_at_ms: 5_000,
             },
             LegacyLimitedDeck {
-                league_id: 29,
+                league_id: Some(29),
                 match_token: "q-0x-b".to_string(),
                 mtgo_match_id: Some(289_328_482),
                 cards: vec![card(300, 1, false)],
                 captured_at_ms: 6_000,
             },
             LegacyLimitedDeck {
-                league_id: 30,
+                league_id: Some(30),
                 match_token: "q-0x-c".to_string(),
                 mtgo_match_id: None,
                 cards: vec![card(300, 1, false)],

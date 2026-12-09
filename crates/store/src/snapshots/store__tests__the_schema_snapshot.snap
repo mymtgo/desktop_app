@@ -277,6 +277,8 @@ table drafts strict=1 without_rowid=0
   column 21 legacy_draft_id INTEGER notnull=0 default=NULL pk=0
   column 22 tournament_id INTEGER notnull=0 default=NULL pk=0
   column 23 tournament_name TEXT notnull=0 default=NULL pk=0
+  column 24 synced_tournament_event_id INTEGER notnull=0 default=NULL pk=0
+  column 25 synced_tournament_name TEXT notnull=0 default=NULL pk=0
   check ((source = 'imported') = (imported_from IS NOT NULL))
   check (abandons_at IS NULL OR state IN ('connecting', 'picking'))
   check (source IN ('log', 'imported'))

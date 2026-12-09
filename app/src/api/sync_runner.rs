@@ -308,6 +308,10 @@ struct Moved {
     slots_released: bool,
     /// The run turned on its Supporter's limited deck slots (#825).
     limited_slots_checked: bool,
+    /// A limited deck slot was turned on after the deck type's plan, so the
+    /// deck type runs once more and the deck goes up in this run, with its
+    /// run and matches (draft sync review I3).
+    limited_slots_turned_on: bool,
     /// The platforms the server confirmed it takes (the manifest's
     /// `platforms` echo); `None` until an answer names them. An API that
     /// predates them would store an Arena or Endstep row as MTGO and serve
@@ -407,8 +411,13 @@ fn run_types(ctx: &SyncContext, full: bool, moved: &mut Moved) -> Result<(), Syn
     for sync_type in SYNC_TYPES {
         let held = run_type(ctx, sync_type, full, moved)?;
         // The run's first answer confirms the platforms only after its own
-        // dirty list went out: what waited for it goes in a second pass.
-        if held.iter().any(|platform| moved.sends(*platform)) {
+        // dirty list went out: what waited for it goes in a second pass. So
+        // do the decks whose limited slot the first answer let this run
+        // turn on (their plan was made with the slot off).
+        let confirmed = held.iter().any(|platform| moved.sends(*platform));
+        let slots_on =
+            sync_type == SyncType::Deck && std::mem::take(&mut moved.limited_slots_turned_on);
+        if confirmed || slots_on {
             run_type(ctx, sync_type, full, moved)?;
         }
     }
@@ -506,6 +515,9 @@ pub(crate) fn boundary() -> String {
 enum RowRef {
     Deck(DeckCandidate),
     League(i64),
+    /// A draft outside a league (`drafts.id`), sent as a league bundle with
+    /// a `draft_run` key (draft sync spec section B).
+    Draft(i64),
     Match(i64),
 }
 
@@ -547,31 +559,40 @@ fn candidates(
                 row: RowRef::Deck(candidate),
             })
             .collect(),
-        SyncType::League | SyncType::Match => {
-            let rows = if sync_type == SyncType::League {
-                store::sync::league_candidates(conn, tier)?
-            } else {
-                store::sync::match_candidates(conn, tier, now_ms)?
-            };
-            rows.into_iter()
-                .map(|candidate| Candidate {
-                    client_id: candidate.client_id,
-                    owned: candidate.owned,
-                    started_at: candidate.started_at,
-                    own_time: candidate.changed_at,
-                    edited: candidate.edited,
-                    touch_key: candidate.touch_key,
-                    platform: candidate.platform,
-                    row: if sync_type == SyncType::League {
-                        RowRef::League(candidate.row_id)
-                    } else {
-                        RowRef::Match(candidate.row_id)
-                    },
-                })
-                .collect()
+        SyncType::League => {
+            let mut found: Vec<Candidate> = store::sync::league_candidates(conn, tier)?
+                .into_iter()
+                .map(|candidate| row_candidate(candidate, RowRef::League))
+                .collect();
+            found.extend(
+                store::sync::draft_candidates(conn, tier)?
+                    .into_iter()
+                    .map(|candidate| row_candidate(candidate, RowRef::Draft)),
+            );
+            // One client id order over both, as the full scan's cursor reads.
+            found.sort_by(|a, b| a.client_id.cmp(&b.client_id));
+            found
         }
+        SyncType::Match => store::sync::match_candidates(conn, tier, now_ms)?
+            .into_iter()
+            .map(|candidate| row_candidate(candidate, RowRef::Match))
+            .collect(),
     };
     Ok(found)
+}
+
+/// A league, draft or match candidate, built from its row by `row`.
+fn row_candidate(candidate: store::sync::RowCandidate, row: fn(i64) -> RowRef) -> Candidate {
+    Candidate {
+        client_id: candidate.client_id,
+        owned: candidate.owned,
+        started_at: candidate.started_at,
+        own_time: candidate.changed_at,
+        edited: candidate.edited,
+        touch_key: candidate.touch_key,
+        platform: candidate.platform,
+        row: row(candidate.row_id),
+    }
 }
 
 /// The bundle parts a type carries (`synced_rows.carry`).
@@ -1037,6 +1058,8 @@ fn build_row(
             Ok(store::sync::league_bundle_input(conn, *league_id)?
                 .map(|input| league_bundle(&input, carry)))
         }
+        RowRef::Draft(draft_id) => Ok(store::sync::draft_bundle_input(conn, *draft_id)?
+            .map(|input| league_bundle(&input, carry))),
         RowRef::Match(match_id) => match store::sync::match_bundle_input(conn, *match_id, timezone)
         {
             Ok(input) => Ok(input.map(|input| match_bundle_owned(input, carry))),
@@ -1057,7 +1080,7 @@ fn build_row(
 fn sidecar_of(row: &RowRef, bundle: &Value) -> Value {
     match row {
         RowRef::Deck(_) => deck_sidecar(bundle),
-        RowRef::League(_) => league_sidecar(bundle),
+        RowRef::League(_) | RowRef::Draft(_) => league_sidecar(bundle),
         RowRef::Match(_) => match_sidecar(bundle),
     }
 }
@@ -1174,7 +1197,9 @@ const LIMITED_SLOTS_PER_RUN: usize = 50;
 
 /// Once per run, for a Supporter (#825: limited decks go up with no
 /// switch): turn on the slot of each unarchived limited deck whose slot is
-/// off, so its matches and runs are taken. Only those decks are asked, at
+/// off, so its matches and runs are taken. A slot turned on here makes the
+/// deck type run again (`run_types`), so the deck goes up in this run too.
+/// Only those decks are asked, at
 /// most `LIMITED_SLOTS_PER_RUN` of them, so a run after the first sends
 /// nothing. An Arena or Endstep deck waits until the server confirms its
 /// platform (as `set_deck_sync`). The free tier never does this. No
@@ -1218,8 +1243,11 @@ fn enable_limited_slots(
         };
         match parse_deck_slot(&response) {
             Ok(slots) if slots.decks.is_some() => {
-                if let Err(error) = ctx.editor.edit(SyncEdit::ApplySlots { slots }) {
-                    tracing::info!(%error, "could not store the limited deck's slot");
+                match ctx.editor.edit(SyncEdit::ApplySlots { slots }) {
+                    Ok(_) => moved.limited_slots_turned_on = true,
+                    Err(error) => {
+                        tracing::info!(%error, "could not store the limited deck's slot");
+                    }
                 }
             }
             Ok(_) => {}
@@ -6004,19 +6032,7 @@ mod tests {
         engine
             .store_endstep_captures(endstep_fixture_captures(), SEED_NOW)
             .expect("store the captures");
-        let mut now = SEED_NOW;
-        for _ in 0..10_000 {
-            let tick = engine.tick(now).expect("tick");
-            now += 1;
-            if !tick.more {
-                break;
-            }
-        }
-        for _ in 0..3 {
-            now += tracker::engine::RESCAN_EVERY_MS;
-            engine.tick(now).expect("tick");
-        }
-        engine.finish().expect("finish");
+        settle(engine, SEED_NOW);
         folder
     }
 
@@ -6504,6 +6520,168 @@ mod tests {
             .count()
     }
 
+    /// Wait until the tracker's startup league sync has run in the OS zone
+    /// it follows: a sync folds away a draft seeded before it (no log event
+    /// stands behind it).
+    fn league_fold_settled(device: &Device) {
+        let (zone, _) = crate::timezone::system_timezone();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !store::league_sync::league_fold_current(&reader(device), zone).expect("fold") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the tracker's league sync never finished"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A Swiss Draft played on `device` (seeded after its startup league
+    /// sync): draft `q-draft` (log, finished, one pick) linked to event
+    /// 9001 `FRA Swiss Draft`, its first round `q-round-1` on the run
+    /// deck `limited:q-draft`, whose slot the cloud holds enabled.
+    fn seed_swiss_draft(cloud: &FakeCloud, device: &Device) {
+        league_fold_settled(device);
+        file_deck(device, "limited:q-draft", true);
+        log_match(device, "q-round-1", NOW - DAY, "limited:q-draft");
+        write(
+            device,
+            "UPDATE decks SET format = 'Limited';
+             INSERT INTO tournaments (mtgo_event_id, account_id, name, format, started_at,
+                 name_synthesized)
+             VALUES (9001, (SELECT id FROM accounts), 'FRA Swiss Draft', 'DFRAFRAFRA',
+                 1799913000000, 0);
+             UPDATE matches SET tournament_id = (SELECT id FROM tournaments),
+                 tournament_event_id = 9001, format = 'DFRAFRAFRA', match_type = NULL;
+             INSERT INTO drafts (draft_token, account_id, source, state, started_at, ended_at,
+                 tournament_id, tournament_name)
+             VALUES ('q-draft', (SELECT id FROM accounts), 'log', 'finished', 1799913000000,
+                 1799914500000, (SELECT id FROM tournaments), 'FRA Swiss Draft');
+             INSERT INTO draft_picks (draft_id, ordinal, pack_number, pick_number,
+                 cards_available, reservations, picked_catalog_id, picked_at)
+             VALUES ((SELECT id FROM drafts), 1, 1, 1, '[5,6]', '[]', 5, 1799913000010);",
+        );
+        cloud
+            .state
+            .lock()
+            .expect("cloud")
+            .enabled
+            .insert("limited_q-draft".to_string());
+    }
+
+    /// Draft sync spec section B: a Swiss Draft has no `leagues` row, so it
+    /// goes up as a league bundle of its own, `draft_{draft token}`, naming
+    /// its run deck `limited:<draft token>` and its tournament.
+    #[test]
+    fn a_swiss_draft_is_uploaded_as_a_draft_run() {
+        let cloud = FakeCloud::start();
+        let here = device("sync-draft-run");
+        seed_swiss_draft(&cloud, &here);
+        let api = linked_as(&cloud.stub.base_url, "qdevice-here");
+        run(&api, &here);
+        let held = cloud.state.lock().expect("cloud");
+        let row = held
+            .rows
+            .get(&("league".to_string(), "draft_q-draft".to_string()))
+            .expect("the draft run is stored");
+        assert_eq!(row.deck_client_id.as_deref(), Some("limited_q-draft"));
+        let bundle: Value = serde_json::from_str(&row.canonical).expect("a bundle");
+        assert_eq!(bundle["league"]["token"], json!("tournament:9001"));
+        assert_eq!(bundle["league"]["kind"], json!("draft"));
+        assert_eq!(
+            bundle["draft_run"]["tournament"]["mtgo_event_id"],
+            json!(9001)
+        );
+        assert_eq!(bundle["drafts"][0]["draft_token"], json!("q-draft"));
+        assert!(
+            held.rows
+                .contains_key(&("match".to_string(), "q-round-1".to_string())),
+            "its match goes up too"
+        );
+        drop(held);
+        assert_eq!(pending(&here)[1], 0, "nothing waits");
+    }
+
+    /// Wait until `sql` on `device` gives `want` (the tracker's league sync
+    /// runs on its own thread after a pull).
+    fn wait_for_lines(device: &Device, sql: &str, want: &[&str]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let found = lines(device, sql);
+            if found == want {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{sql}: still {found:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Draft sync spec section C: a fresh device pulls the Swiss Draft's
+    /// deck, its draft run (before the matches) and its match, and its own
+    /// league sync places the draft in its tournament with no `leagues` row:
+    /// its Limited page lists `tournament:9001` under the bundle's name, its
+    /// Leagues page does not, and the pulled rows are never sent back.
+    #[test]
+    fn a_swiss_draft_reaches_the_other_device() {
+        let cloud = FakeCloud::start();
+        let here = device("sync-draft-run-pull-here");
+        let there = device("sync-draft-run-pull-there");
+        seed_swiss_draft(&cloud, &here);
+        league_fold_settled(&there);
+        let here_api = linked_as(&cloud.stub.base_url, "qdevice-here");
+        let deck_id = ids(
+            &here,
+            "SELECT id FROM decks WHERE mtgo_id = 'limited:q-draft'",
+        )[0];
+        // By hand: the runner's `enable_limited_slots` has its own tests.
+        toggle(&here_api, &here, deck_id, true).expect("a slot");
+        run(&here_api, &here);
+        let there_api = linked_as(&cloud.stub.base_url, "qdevice-there");
+        run(&there_api, &there);
+        wait_for_lines(
+            &there,
+            "SELECT d.draft_token || ' ' || d.source || ' ' || t.mtgo_event_id || ' ' || t.name
+                 || ' ' || a.username
+             FROM drafts d JOIN tournaments t ON t.id = d.tournament_id
+             JOIN accounts a ON a.id = d.account_id",
+            &["q-draft imported 9001 FRA Swiss Draft Qplayer"],
+        );
+        assert_eq!(
+            lines(&there, "SELECT 'leagues ' || COUNT(*) FROM leagues"),
+            vec!["leagues 0".to_string()]
+        );
+        assert_eq!(
+            lines(
+                &there,
+                "SELECT m.token || ' ' || d.mtgo_id FROM matches m
+                 JOIN deck_versions v ON v.id = m.deck_version_id
+                 JOIN decks d ON d.id = v.deck_id"
+            ),
+            vec!["q-round-1 limited:q-draft".to_string()],
+            "the pulled match keeps its run deck"
+        );
+        let listed: Vec<String> = limited_page(&there)
+            .into_iter()
+            .map(|row| row.split(" | ").take(2).collect::<Vec<_>>().join(" | "))
+            .collect();
+        assert_eq!(
+            listed,
+            vec!["tournament:9001 | FRA Swiss Draft".to_string()]
+        );
+        assert!(leagues_page(&there).is_empty(), "no Leagues page entry");
+        let from = cloud.stub.requests().len();
+        run(&there_api, &there);
+        for client_id in ["draft_q-draft", "limited_q-draft"] {
+            assert!(
+                sent_since(&cloud, from, client_id).is_empty(),
+                "{client_id} is never sent back"
+            );
+        }
+        assert_eq!(pending(&there), [0, 0, 0], "nothing waits on B");
+    }
+
     /// Review I4 (A): device B pushed the run at 5-0; device A, behind on
     /// the course, builds a 4-0 late (its clock is past B's). The server
     /// keeps 5-0, A takes it, and both devices settle on it.
@@ -6970,5 +7148,540 @@ mod tests {
         let held = cloud.state.lock().expect("cloud");
         assert_eq!(held.rows.len(), 2);
         assert!(held.rows.values().all(|row| row.platform.is_none()));
+    }
+
+    // ---- MTGO limited runs between two devices (draft sync spec) ---------
+
+    /// The Limited page's rows on `device`: run key, title, kind, state,
+    /// record, picks, registered deck, deck versions, matches, and whether a
+    /// league holds the run.
+    fn limited_page(device: &Device) -> Vec<String> {
+        let view = crate::limited::index(
+            &reader(device),
+            &crate::limited::LimitedIndexQuery::default(),
+            NOW,
+            Tz::UTC,
+        )
+        .expect("the Limited page");
+        view.rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "{} | {} | {} | {} | {}-{} | picks {} | registered {} | versions {} \
+                     | matches {} | in league {}",
+                    row.run_key.as_deref().unwrap_or("-"),
+                    row.title,
+                    row.kind,
+                    row.state,
+                    row.wins,
+                    row.losses,
+                    row.picks_made,
+                    row.deck_registered,
+                    row.version_count,
+                    row.matches.len(),
+                    row.in_league
+                )
+            })
+            .collect()
+    }
+
+    /// The Leagues page's runs on `device`: key and name.
+    fn leagues_page(device: &Device) -> Vec<String> {
+        let query = crate::leagues::LeagueListQuery {
+            format: None,
+            state: crate::leagues::LeagueStateChip::All,
+            deck_id: None,
+            archetype_id: None,
+            search: None,
+            sort: crate::leagues::LeagueSort::Newest,
+            page: 1,
+        };
+        crate::leagues::list(&reader(device), &query, Tz::UTC)
+            .expect("the Leagues page")
+            .runs
+            .iter()
+            .map(|run| format!("{} | {}", run.key, run.name))
+            .collect()
+    }
+
+    /// The Limited page's rows without their run keys: each device keys a
+    /// run its own way (a pulled run is `0x:`, as a 0.x import).
+    fn limited_page_unkeyed(device: &Device) -> Vec<String> {
+        limited_page(device)
+            .into_iter()
+            .map(|row| {
+                row.split_once(" | ")
+                    .map_or(row.clone(), |(_, rest)| rest.to_string())
+            })
+            .collect()
+    }
+
+    /// Wait until `device`'s Limited page shows `want`, run keys aside (the
+    /// tracker's league sync runs on its own thread after a pull).
+    fn wait_for_limited_page(device: &Device, want: &[String]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let found = limited_page_unkeyed(device);
+            if found == want {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the Limited page: still {found:?}, want {want:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The client ids an upload request carries.
+    fn uploaded_ids(request: &Recorded) -> Vec<String> {
+        multipart_fields(request)
+            .into_iter()
+            .filter(|(name, _)| name.ends_with("[client_id]"))
+            .map(|(_, bytes)| String::from_utf8_lossy(&bytes).to_string())
+            .collect()
+    }
+
+    /// The requests since `from` that offered (a manifest's `dirty`) or
+    /// uploaded `client_id`.
+    fn sent_since(cloud: &FakeCloud, from: usize, client_id: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for request in &cloud.stub.requests()[from..] {
+            let offered = request.target == MANIFEST
+                && body(request)["dirty"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| entry["client_id"] == json!(client_id));
+            let uploaded =
+                request.target == BLOBS && uploaded_ids(request).iter().any(|id| id == client_id);
+            if offered || uploaded {
+                found.push(request.target.clone());
+            }
+        }
+        found
+    }
+
+    /// The client ids the cloud holds of `sync_type`.
+    fn cloud_ids(cloud: &FakeCloud, sync_type: &str) -> Vec<String> {
+        let held = cloud.state.lock().expect("cloud");
+        held.rows
+            .keys()
+            .filter(|(kind, _)| kind == sync_type)
+            .map(|(_, client_id)| client_id.clone())
+            .collect()
+    }
+
+    /// The hobbit fixture's draft: a HOB league draft of 42 picks and three
+    /// matches, each with its registered deck.
+    const HOBBIT_DRAFT: &str = "791bacca-caea-4d88-b6c7-3bc067d412c2";
+
+    /// The hobbit draft log read into `device`'s database by a tracker of
+    /// its own (after the device's startup league sync), then the league
+    /// sync that gives the run its `limited:` deck, as on the machine that
+    /// played it.
+    fn seed_hobbit(device: &Device, label: &str) -> TestDir {
+        league_fold_settled(device);
+        let fixture = fixture_tools::load_fixture("draft_hobbit");
+        let folder = TestDir::new(label);
+        folder.write("logs/mtgo.log", &fixture.bytes);
+        let config = tracker::TrackerConfig {
+            db_path: device.state.db_path.clone(),
+            timezone: fixture.meta.tz(),
+            os_timezone: None,
+            log_overrides: vec![folder.join("logs")],
+            arena_log_overrides: Vec::new(),
+            mtgo_data_folder: Some(folder.join("mtgo-data")),
+            replay_day_anchor: Some(fixture.meta.day_anchor()),
+            watching: true,
+            arena_enabled: false,
+            endstep_enabled: false,
+        };
+        let now = fixture.meta.now_ms();
+        let engine = tracker::Engine::open(
+            config,
+            mtgo_log::Env::current(),
+            Arc::default(),
+            Vec::new(),
+            now,
+        )
+        .expect("open a seeding tracker");
+        settle(engine, now);
+        let mut writer = store::open_writer(&device.state.db_path).expect("writer");
+        store::league_sync::sync_all(&mut writer, fixture.meta.tz(), now).expect("league sync");
+        folder
+    }
+
+    /// Tick a seeding tracker until it has read everything, then stop it.
+    fn settle(mut engine: tracker::Engine, start_ms: i64) {
+        let mut now = start_ms;
+        for _ in 0..10_000 {
+            let tick = engine.tick(now).expect("tick");
+            now += 1;
+            if !tick.more {
+                break;
+            }
+        }
+        for _ in 0..3 {
+            now += tracker::engine::RESCAN_EVERY_MS;
+            engine.tick(now).expect("tick");
+        }
+        engine.finish().expect("finish");
+    }
+
+    /// `runs` sealed league runs of `matches` won matches each, as the log
+    /// stores them for account `Qlocal`: the league joined, then each match
+    /// and its registered deck. Run `n` is league `q-sealed-league-n`, its
+    /// matches `q-sealed-n-m`, an hour apart; runs start a day apart.
+    fn sealed_runs(conn: &mut store::Connection, runs: u32, matches: u32) {
+        use mtgo_protocol::{EventKind, Subjects};
+        use store::write::{MatchWrite, NewEvent, NewLogFile, WriteBatch, commit};
+        let file_id = store::write::insert_log_file(
+            conn,
+            &NewLogFile {
+                path: "Q/sealed.log".to_string(),
+                identity_hash: 1,
+                head_hash: 2,
+                head_len: 10,
+                created_at_fs: Some(5),
+                day_anchor: chrono::NaiveDate::from_ymd_opt(2026, 8, 22).expect("date"),
+                timezone: "UTC".to_string(),
+                inherited_username: Some("Qlocal".to_string()),
+                seen_at_ms: 100,
+            },
+        )
+        .expect("log file");
+        let event =
+            |offset: u64, kind: EventKind, subjects: Subjects, at_ms: i64, raw: String| NewEvent {
+                log_file_id: file_id,
+                byte_offset: offset,
+                kind: Some(kind),
+                subjects,
+                logged_at_ms: at_ms,
+                raw,
+                quarantined: false,
+            };
+        let mut events = Vec::new();
+        let mut views = Vec::new();
+        for run in 0..runs {
+            let league = format!("q-sealed-league-{run}");
+            let base = NOW - 200 * DAY + i64::from(run) * DAY;
+            let offset = u64::from(run) * 1_000;
+            events.push(event(
+                offset + 10,
+                EventKind::LeagueJoined,
+                Subjects {
+                    league_token: Some(league.clone()),
+                    league_event_id: Some(11_039),
+                    ..Subjects::default()
+                },
+                base - 60_000,
+                "12:00:00 [INF] (UI|Qleague)".to_string(),
+            ));
+            for index in 0..matches {
+                let token = format!("q-sealed-{run}-{index}");
+                let at = base + i64::from(index) * 3_600_000;
+                let mut played =
+                    crate::summary::testing::view(&token, at, mtgo_match::MatchState::Complete);
+                played.league_token = Some(league.clone());
+                played.format = Some("S6FRA".to_string());
+                played.match_type = None;
+                played.mtgo_match_id = None;
+                for game in &mut played.games {
+                    game.mtgo_game_id = None;
+                }
+                views.push(MatchWrite::Upsert {
+                    view: Box::new(played),
+                    revision: 1,
+                });
+                // Each match registers a list of its own (23 to 25 cards).
+                let cards: Vec<String> = (1_000..1_023 + index)
+                    .map(|catalog_id| {
+                        format!(
+                            "{{\"CatalogID\":{catalog_id},\"Quantity\":1,\"InSideboard\":false}}"
+                        )
+                    })
+                    .collect();
+                let raw = format!(
+                    "12:07:09 [INF] (BaseClient|Inbound: FlsMatchDeckGetRespMessage) \
+                     {{\"MatchToken\":\"{token}\",\"MatchID\":7,\"Cards\":[{}]}}",
+                    cards.join(",")
+                );
+                events.push(event(
+                    offset + 100 + u64::from(index) * 10,
+                    EventKind::MatchDeckRegistered,
+                    Subjects {
+                        match_token: Some(token.clone()),
+                        ..Subjects::default()
+                    },
+                    at + 60_000,
+                    raw,
+                ));
+            }
+        }
+        let batch = WriteBatch {
+            events,
+            matches: views,
+            ..WriteBatch::default()
+        };
+        commit(conn, &batch).expect("the sealed runs");
+    }
+
+    /// A device whose database `seed` fills before its tracker starts (an
+    /// app opening the database it left), once the tracker's startup league
+    /// sync is done.
+    fn device_seeded(label: &str, seed: impl FnOnce(&mut store::Connection)) -> Device {
+        let dir = TestDir::new(label);
+        let prepared =
+            crate::startup::prepare(&dir.join("data"), (Tz::UTC, None)).expect("prepare");
+        let mut writer = store::open_writer(&prepared.db_path).expect("writer");
+        drop(prepared);
+        seed(&mut writer);
+        drop(writer);
+        let (state, events) = ready_state(&dir);
+        let device = Device {
+            _dir: dir,
+            state,
+            _events: events,
+        };
+        league_fold_settled(&device);
+        device
+    }
+
+    /// A syncs once (the run turns its limited deck slots on and sends the
+    /// decks, the run and its matches), then B twice: B's Limited page
+    /// shows the run as A's does, and B sends none of A's rows back, from
+    /// its first sync on.
+    fn limited_run_reaches_the_other_device(cloud: &FakeCloud, here: &Device, there: &Device) {
+        let on_a = limited_page_unkeyed(here);
+        assert_eq!(on_a.len(), 1, "{on_a:?}");
+        let here_api = linked_as(&cloud.stub.base_url, "qdevice-here");
+        run(&here_api, here);
+        assert_eq!(pending(here), [0, 0, 0], "everything went up in one run");
+        let from_a: Vec<String> = ["deck", "league", "match"]
+            .into_iter()
+            .flat_map(|sync_type| cloud_ids(cloud, sync_type))
+            .collect();
+        assert!(
+            from_a.iter().any(|id| id.starts_with("limited_")),
+            "{from_a:?}"
+        );
+        let there_api = linked_as(&cloud.stub.base_url, "qdevice-there");
+        let from = cloud.stub.requests().len();
+        run(&there_api, there);
+        wait_for_limited_page(there, &on_a);
+        assert!(leagues_page(here).is_empty(), "no Leagues page entry on A");
+        assert!(leagues_page(there).is_empty(), "no Leagues page entry on B");
+        run(&there_api, there);
+        for client_id in &from_a {
+            assert!(
+                sent_since(cloud, from, client_id).is_empty(),
+                "B sends {client_id} back"
+            );
+        }
+        assert_eq!(pending(there), [0, 0, 0], "nothing waits on B");
+    }
+
+    /// Draft sync spec, testing: A's draft league run (42 picks, its
+    /// registered decks, three matches) shows on B's Limited page with A's
+    /// record. The Leagues page lists constructed runs only, on both.
+    #[test]
+    fn a_league_draft_reaches_the_other_device() {
+        let cloud = FakeCloud::start();
+        let here = device("sync-limited-draft-here");
+        let there = device("sync-limited-draft-there");
+        let _seed = seed_hobbit(&here, "sync-limited-draft-seed");
+        league_fold_settled(&there);
+        let on_a = limited_page(&here);
+        assert_eq!(on_a.len(), 1, "{on_a:?}");
+        let row = &on_a[0];
+        for part in [
+            format!("draft:{HOBBIT_DRAFT} | "),
+            " | 1-2 | ".to_string(),
+            " | picks 42 | registered true | ".to_string(),
+            " | matches 3 | in league true".to_string(),
+        ] {
+            assert!(row.contains(&part), "{row} lacks {part}");
+        }
+        limited_run_reaches_the_other_device(&cloud, &here, &there);
+    }
+
+    #[test]
+    fn a_sealed_run_reaches_the_other_device() {
+        let cloud = FakeCloud::start();
+        let here = device_seeded("sync-limited-sealed-here", |conn| sealed_runs(conn, 1, 3));
+        let there = device("sync-limited-sealed-there");
+        league_fold_settled(&there);
+        let on_a = limited_page(&here);
+        assert_eq!(on_a.len(), 1, "{on_a:?}");
+        let row = &on_a[0];
+        for part in [
+            " | sealed | ",
+            " | 3-0 | ",
+            " | registered true | versions 3 | matches 3 | in league true",
+        ] {
+            assert!(row.contains(part), "{row} lacks {part}");
+        }
+        limited_run_reaches_the_other_device(&cloud, &here, &there);
+    }
+
+    /// Review I3: a run and its matches reach B before the run's deck (as
+    /// when an older runner sent a new `limited:` deck a run late). B makes
+    /// no deck of its own for the pulled run, so it never uploads one: A
+    /// syncs, B, A (the deck now), then B twice, and B's matches end on A's
+    /// deck.
+    #[test]
+    fn a_pulled_run_before_its_deck_never_makes_b_upload_a_deck() {
+        let cloud = FakeCloud::start();
+        let here = device_seeded("sync-limited-deck-late-here", |conn| {
+            sealed_runs(conn, 1, 3)
+        });
+        let there = device("sync-limited-deck-late-there");
+        league_fold_settled(&there);
+        // B already knows the account (it has played on it), so the pulled
+        // run is filed under it.
+        write(
+            &there,
+            "INSERT INTO accounts (username, first_seen_at) VALUES ('Qlocal', 0)",
+        );
+        let here_api = linked_as(&cloud.stub.base_url, "qdevice-here");
+        run(&here_api, &here);
+        let decks = cloud_ids(&cloud, "deck");
+        assert_eq!(decks.len(), 1, "{decks:?}");
+        let deck = decks[0].clone();
+        assert!(deck.starts_with("limited_sealed_"), "{deck}");
+        // The deck goes up a run late: the cloud loses it, A sends it again.
+        cloud
+            .state
+            .lock()
+            .expect("cloud")
+            .rows
+            .remove(&("deck".to_string(), deck.clone()));
+        write(
+            &here,
+            &format!("DELETE FROM synced_rows WHERE type = 'deck' AND client_id = '{deck}'"),
+        );
+
+        let there_api = linked_as(&cloud.stub.base_url, "qdevice-there");
+        let from = cloud.stub.requests().len();
+        run(&there_api, &there);
+        wait_for_lines(
+            &there,
+            "SELECT 'matches in run ' || COUNT(*) FROM matches WHERE league_id IS NOT NULL",
+            &["matches in run 3"],
+        );
+        // The league sync B's tracker runs after the pull, by hand so the
+        // check below follows it.
+        let mut writer = store::open_writer(&there.state.db_path).expect("writer");
+        store::league_sync::sync_all(&mut writer, Tz::UTC, NOW).expect("league sync");
+        drop(writer);
+        assert_eq!(
+            lines(
+                &there,
+                "SELECT 'limited decks ' || COUNT(*) FROM decks WHERE mtgo_id LIKE 'limited:%'"
+            ),
+            vec!["limited decks 0".to_string()],
+            "B makes no deck for a pulled run"
+        );
+        run(&here_api, &here);
+        assert_eq!(cloud_ids(&cloud, "deck"), vec![deck.clone()]);
+        run(&there_api, &there);
+        wait_for_lines(
+            &there,
+            "SELECT 'on the run deck ' || COUNT(*) FROM matches m
+             JOIN deck_versions v ON v.id = m.deck_version_id
+             JOIN decks d ON d.id = v.deck_id WHERE d.mtgo_id LIKE 'limited:sealed_%'",
+            &["on the run deck 3"],
+        );
+        run(&there_api, &there);
+        let uploaded_decks: Vec<String> = cloud.stub.requests()[from..]
+            .iter()
+            .filter(|request| {
+                request.target == BLOBS
+                    && multipart_fields(request).get("type").map(Vec::as_slice)
+                        == Some(b"deck".as_slice())
+            })
+            .flat_map(uploaded_ids)
+            .collect();
+        assert_eq!(
+            uploaded_decks,
+            vec![deck.clone()],
+            "only A's resend: B never uploads a limited deck"
+        );
+        assert_eq!(pending(&there), [0, 0, 0], "nothing waits on B");
+    }
+
+    /// Draft sync spec section A: a database folded before the limited
+    /// decks existed refolds once at start, and one sync sends every old
+    /// run, its deck and its matches, in requests within the runner's
+    /// limits (the decks whose slots it turned on go in the same run,
+    /// review I3).
+    #[test]
+    fn an_upgraded_database_sends_its_old_limited_runs() {
+        let cloud = FakeCloud::start();
+        let here = device_seeded("sync-limited-upgraded", |conn| {
+            sealed_runs(conn, 50, 2);
+            crate::commands::tests::sync_leagues(conn);
+            // As the older fold left it: no limited deck at all.
+            conn.execute_batch(&format!(
+                "UPDATE matches SET deck_version_id = NULL;
+                 UPDATE leagues SET deck_id = NULL, deck_version_id = NULL;
+                 DELETE FROM deck_versions;
+                 DELETE FROM decks;
+                 UPDATE derivations SET version = {} WHERE name = '{}';",
+                leagues::FOLD_VERSION - 1,
+                store::league_sync::LEAGUE_FOLD_DERIVATION
+            ))
+            .expect("an older fold");
+        });
+        let limited_decks = "SELECT COUNT(*) FROM decks WHERE mtgo_id LIKE 'limited:sealed_%'";
+        assert_eq!(
+            ids(&here, limited_decks),
+            vec![50],
+            "the refold made the decks"
+        );
+        let api = linked_as(&cloud.stub.base_url, "qdevice-here");
+        run(&api, &here);
+        assert_eq!(cloud_ids(&cloud, "league").len(), 50);
+        let matches = cloud_ids(&cloud, "match");
+        assert_eq!(matches.len(), 100);
+        assert!(matches.iter().all(|token| token.starts_with("q-sealed-")));
+        for request in cloud.stub.requests() {
+            if request.target == BLOBS {
+                assert!(uploaded_ids(&request).len() <= BLOBS_PER_REQUEST);
+            }
+        }
+        let decks = cloud_ids(&cloud, "deck");
+        assert_eq!(decks.len(), 50);
+        assert!(decks.iter().all(|deck| deck.starts_with("limited_sealed_")));
+        assert_eq!(pending(&here), [0, 0, 0], "nothing waits");
+    }
+
+    /// A free account's limited runs stay on the device: no slot is asked,
+    /// and no run, match or limited deck is offered or uploaded.
+    #[test]
+    fn a_free_device_sends_no_limited_run() {
+        let cloud = FakeCloud::start();
+        cloud.state.lock().expect("cloud").free = true;
+        let here = device_seeded("sync-limited-free", |conn| sealed_runs(conn, 1, 3));
+        assert_eq!(limited_page(&here).len(), 1);
+        let client_id = lines(
+            &here,
+            "SELECT sync_client_id FROM leagues WHERE kind = 'sealed'",
+        )
+        .remove(0);
+        let deck = lines(&here, "SELECT mtgo_id FROM decks").remove(0);
+        assert!(deck.starts_with("limited:sealed_"), "{deck}");
+        let api = linked_as(&cloud.stub.base_url, "qdevice-here");
+        run(&api, &here);
+        run(&api, &here);
+        let mut sent = sent_since(&cloud, 0, &client_id);
+        sent.extend(sent_since(&cloud, 0, &deck.replace(':', "_")));
+        for index in 0..3 {
+            sent.extend(sent_since(&cloud, 0, &format!("q-sealed-0-{index}")));
+        }
+        assert!(sent.is_empty(), "{sent:?}");
+        let held = cloud.state.lock().expect("cloud");
+        assert!(held.rows.is_empty() && held.enabled.is_empty());
     }
 }

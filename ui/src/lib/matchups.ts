@@ -1,4 +1,6 @@
 import type { GameStatsRowView, MatchHistoryView, MatchupView, PerGameView } from '@/bindings'
+import { matchesText, outcomeRecord, rateMove, spanText, type ChartRangeSummary } from './charts'
+import type { ChartRange } from './chartScrub'
 import { winRateTone } from './decks'
 
 /**
@@ -192,6 +194,24 @@ export function trendPoints(history: MatchHistoryView[]): TrendPoint[] {
       cumRate: total > 0 ? Math.round((cumWins / total) * 100) : 0,
     }
   })
+}
+
+/**
+ * The drawer trend's tooltip for the matches from `range.from` to
+ * `range.to`, both included: the first and last match's dates and how many,
+ * the record, and as the trend the running win rate before the first (none
+ * before the drawer's first match) and after the last.
+ */
+export function trendRangeSummary(points: TrendPoint[], range: ChartRange): ChartRangeSummary | null {
+  const first = points[range.from]
+  const last = points[range.to]
+  if (!first || !last) return null
+  return {
+    heading: `${spanText(first.dateLabel, last.dateLabel)} \u00b7 ${matchesText(range.to - range.from + 1)}`,
+    record: outcomeRecord(points.slice(range.from, range.to + 1).map((point) => point.outcome)),
+    trend: rateMove(points[range.from - 1]?.cumRate ?? null, last.cumRate),
+    decks: [],
+  }
 }
 
 /** The matches the trend labels: at most six, always the last (0.x `tickValues`). */

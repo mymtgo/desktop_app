@@ -646,7 +646,7 @@ impl Builder {
                     });
                 }
                 limited.decks.push(LegacyLimitedDeck {
-                    league_id: legacy_league,
+                    league_id: Some(legacy_league),
                     match_token: view.token.clone(),
                     mtgo_match_id,
                     cards,

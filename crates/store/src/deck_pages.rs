@@ -20,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::StoreError;
 use crate::card_stats::{CardStatsFilter, card_stats};
 use crate::decks::card_infos;
+use crate::draft_saves::limited_deck_sql;
 use crate::names::stored_outcome;
 use crate::platform::{BestOf, Platform, deck_of_platform};
 
@@ -286,11 +287,12 @@ fn applied_archetype(
 /// (`?2`, NULL for all), archived ones only when `?3` is 0.
 fn deck_scope(platform: u32) -> String {
     format!(
-        "d.format <> 'Limited'
+        "NOT {limited}
   AND (?1 IS NULL OR d.account_id = ?1)
   AND {of_platform}
   AND (?2 IS NULL OR d.format = ?2)
   AND (?3 = 0 OR d.archived_at IS NULL)",
+        limited = limited_deck_sql("d"),
         of_platform = deck_of_platform("d", platform)
     )
 }

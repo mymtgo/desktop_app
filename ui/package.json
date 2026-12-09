@@ -1,7 +1,7 @@
 {
   "name": "mymtgo-ui",
   "private": true,
-  "version": "1.4.5",
+  "version": "1.5.0-rc.1",
   "type": "module",
   "packageManager": "pnpm@10.26.2",
   "scripts": {

@@ -505,7 +505,7 @@ fn read_snapshots(
             .or_else(|| by_token.get(token.as_str()).copied())
             .and_then(|row| row.mtgo_match_id);
         read.data.decks.push(LegacyLimitedDeck {
-            league_id,
+            league_id: Some(league_id),
             match_token: token,
             mtgo_match_id,
             cards: parsed,
@@ -527,7 +527,7 @@ fn add_version_decks(
         .data
         .decks
         .iter()
-        .map(|deck| (deck.league_id, deck.match_token.clone()))
+        .filter_map(|deck| Some((deck.league_id?, deck.match_token.clone())))
         .collect();
     let mut ids: Vec<&i64> = matches.keys().collect();
     ids.sort();
@@ -549,7 +549,7 @@ fn add_version_decks(
             continue;
         };
         read.data.decks.push(LegacyLimitedDeck {
-            league_id,
+            league_id: Some(league_id),
             match_token: row.token.clone(),
             mtgo_match_id: row.mtgo_match_id,
             cards,

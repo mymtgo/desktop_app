@@ -621,7 +621,7 @@ fn a_league_of_another_player_is_left_out_with_its_draft_and_decks() {
             .data
             .decks
             .iter()
-            .all(|deck| deck.match_token != "q-tok-5" && deck.league_id != 40),
+            .all(|deck| deck.match_token != "q-tok-5" && deck.league_id != Some(40)),
         "{:?}",
         limited.data.decks
     );

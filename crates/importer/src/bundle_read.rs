@@ -378,7 +378,7 @@ fn archetype_sides(bundle: &Value, local_username: Option<&str>) -> Vec<Archetyp
     sides
 }
 
-fn legacy_draft(draft: &DraftInput, league_id: i64, course_id: Option<i64>) -> LegacyDraft {
+fn legacy_draft(draft: &DraftInput, league_id: Option<i64>, course_id: Option<i64>) -> LegacyDraft {
     let mut picks = Vec::new();
     let mut notes = Vec::new();
     for pick in &draft.picks {
@@ -421,7 +421,7 @@ fn legacy_draft(draft: &DraftInput, league_id: i64, course_id: Option<i64>) -> L
     picks.sort_by_key(|pick| pick.ordinal);
     LegacyDraft {
         legacy_id: pulled_legacy_id(&draft.draft_token),
-        league_id: Some(league_id),
+        league_id,
         draft: limited::Draft {
             token: draft.draft_token.clone(),
             league_event_id: None,
@@ -463,9 +463,12 @@ fn registered_cards(cards: &Value) -> Vec<limited::RegisteredCard> {
 }
 
 /// A pulled league (`read_league_bundle`) as the 0.x league and limited
-/// imports take it, under the synthetic 0.x id of its client id.
+/// imports take it, under the synthetic 0.x id of its client id. A draft run
+/// (`draft_run`, draft sync spec section C) has no league: its draft and
+/// registered decks name none.
 pub fn pulled_league(input: &LeagueBundleInput, client_id: &str) -> PulledLeague {
     let legacy_id = pulled_legacy_id(client_id);
+    let league_id = input.draft_run.is_none().then_some(legacy_id);
     let deck = match (&input.deck_mtgo_id, &input.deck_version_signature) {
         (Some(deck), Some(signature)) => Some(LeagueDeck {
             deck_mtgo_id: deck.clone(),
@@ -500,7 +503,7 @@ pub fn pulled_league(input: &LeagueBundleInput, client_id: &str) -> PulledLeague
     let drafts = input
         .drafts
         .iter()
-        .map(|draft| legacy_draft(draft, legacy_id, input.mtgo_course_id))
+        .map(|draft| legacy_draft(draft, league_id, input.mtgo_course_id))
         .collect();
     let mut decks = Vec::new();
     for snapshot in &input.snapshots {
@@ -512,7 +515,7 @@ pub fn pulled_league(input: &LeagueBundleInput, client_id: &str) -> PulledLeague
             continue;
         }
         decks.push(LegacyLimitedDeck {
-            league_id: legacy_id,
+            league_id,
             match_token,
             mtgo_match_id: None,
             cards,
@@ -529,6 +532,7 @@ pub fn pulled_league(input: &LeagueBundleInput, client_id: &str) -> PulledLeague
             user_dropped_at_ms: input.user_dropped_at_ms,
             edited_at_ms: input.edited_at_ms,
         },
+        draft_run: input.draft_run.clone(),
     }
 }
 
@@ -624,5 +628,73 @@ mod tests {
         assert_eq!(ranked.status.as_deref(), Some("rated"));
         assert_eq!(ranked.rating_after, Some(1510));
         assert_eq!(ranked.delta, None);
+    }
+
+    fn draft_run_input(draft_run: Option<sync_bundles::DraftRun>) -> LeagueBundleInput {
+        LeagueBundleInput {
+            platform: sync_bundles::BundlePlatform::Mtgo,
+            token: "tournament:9001".to_string(),
+            name: "Qcube Swiss Draft".to_string(),
+            format: Some("DFRAFRAFRA".to_string()),
+            started_at_ms: 1_000,
+            joined_at_ms: None,
+            dropped_at_ms: None,
+            completed_at_ms: None,
+            state: "active".to_string(),
+            notes: None,
+            manual: false,
+            kind: "draft".to_string(),
+            set_code: None,
+            mtgo_course_id: None,
+            deck_mtgo_id: Some("limited:q-draft".to_string()),
+            deck_version_signature: Some("q-sig".to_string()),
+            drafts: vec![sync_bundles::league::DraftInput {
+                draft_token: "q-draft".to_string(),
+                mtgo_draft_id: None,
+                pod_token: None,
+                seat_count: 8,
+                seat_index: None,
+                booster_catalog_id: None,
+                state: "finished".to_string(),
+                pack_size: 14,
+                picks_expected: 42,
+                started_at_ms: Some(1_000),
+                ended_at_ms: Some(2_000),
+                picks: Vec::new(),
+            }],
+            snapshots: vec![sync_bundles::league::SnapshotInput {
+                cards: json!([{"catalog_id": 5, "quantity": 1, "sideboard": false}]),
+                signature: "q-sig".to_string(),
+                captured_at_ms: 3_000,
+                match_token: Some("q-round-1".to_string()),
+            }],
+            removed_at_ms: None,
+            user_state: None,
+            user_dropped_at_ms: None,
+            edited_at_ms: None,
+            draft_run,
+        }
+    }
+
+    // Draft sync spec section C: a draft run has no league, so its draft and
+    // registered decks name none.
+    #[test]
+    fn a_pulled_draft_run_names_no_league() {
+        let run = sync_bundles::DraftRun {
+            tournament: Some(sync_bundles::TournamentRef {
+                mtgo_event_id: 9001,
+                name: Some("Qcube Swiss Draft".to_string()),
+            }),
+        };
+        let pulled = pulled_league(&draft_run_input(Some(run.clone())), "draft_q-draft");
+        assert_eq!(pulled.draft_run, Some(run));
+        assert_eq!(pulled.drafts[0].league_id, None);
+        assert_eq!(pulled.decks[0].league_id, None);
+
+        let league = pulled_league(&draft_run_input(None), "q-league_1");
+        assert_eq!(league.draft_run, None);
+        let legacy_id = pulled_legacy_id("q-league_1");
+        assert_eq!(league.drafts[0].league_id, Some(legacy_id));
+        assert_eq!(league.decks[0].league_id, Some(legacy_id));
     }
 }

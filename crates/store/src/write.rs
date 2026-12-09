@@ -2902,7 +2902,7 @@ mod tests {
             let rerun = ImportedLimited {
                 drafts: Vec::new(),
                 decks: vec![LegacyLimitedDeck {
-                    league_id: 9,
+                    league_id: Some(9),
                     match_token: OTHER.to_string(),
                     mtgo_match_id: Some(42),
                     cards: vec![limited::RegisteredCard {
