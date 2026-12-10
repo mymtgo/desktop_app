@@ -103,6 +103,7 @@ function view(fields: Partial<HomeDashboardView>): HomeDashboardView {
     results: {} as ResultsView,
     leagueResults: null,
     matchups: null,
+    styles: null,
     yourColours: null,
     recentMatches: null,
     league: null,

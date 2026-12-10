@@ -37,6 +37,11 @@ fn global_row(uuid: &str, share: Option<f64>) -> GlobalShare {
     }
 }
 
+/// A ready global answer.
+fn ready_answer(rows: Vec<GlobalShare>) -> GlobalAnswer {
+    GlobalAnswer::Ready(rows)
+}
+
 fn shares(rows: &[(&str, Option<f64>)]) -> MetagameShares {
     MetagameShares {
         format: "modern".to_string(),
@@ -90,10 +95,7 @@ fn the_global_column_is_fetched_once_then_read_from_the_cache() {
     cache.store("modern:30", Some(shares(&[("q-storm", Some(6.2))])), NOW);
     assert_eq!(
         global_answer(false, "modern", 30, &mut cache, NOW + 1),
-        (
-            GlobalAnswer::Ready(vec![global_row("q-storm", Some(6.2))]),
-            None
-        )
+        (ready_answer(vec![global_row("q-storm", Some(6.2))]), None)
     );
     // A failure reads as unavailable.
     cache.begin("modern:7");
@@ -171,7 +173,7 @@ fn the_page_fills_the_tiles_and_asks_for_the_global_column() {
     let mut asked = Vec::new();
     let mut global = |key: &str, days: u32| {
         asked.push((key.to_string(), days));
-        GlobalAnswer::Ready(vec![
+        ready_answer(vec![
             global_row("q-storm", Some(40.0)),
             global_row("q-burn", Some(10.0)),
         ])
@@ -268,7 +270,7 @@ fn tiles_show_the_websites_cards_else_their_stored_lists() {
     };
     let mut storm = global_row("q-storm", Some(40.0));
     storm.cards = vec![website];
-    let mut ready = |_: &str, _: u32| GlobalAnswer::Ready(vec![storm.clone()]);
+    let mut ready = |_: &str, _: u32| ready_answer(vec![storm.clone()]);
     let page = metagame_page(
         &conn,
         None,
@@ -370,7 +372,7 @@ fn the_mtgo_page_is_unchanged() {
     let mut asked = Vec::new();
     let mut global = |key: &str, days: u32| {
         asked.push((key.to_string(), days));
-        GlobalAnswer::Ready(vec![global_row("q-storm", Some(40.0))])
+        ready_answer(vec![global_row("q-storm", Some(40.0))])
     };
     let page = metagame_page(
         &conn,
@@ -1041,4 +1043,149 @@ fn decklist_cards_without_card_data_are_looked_up_and_then_show_mana_costs() {
     let mut again: Vec<Vec<u32>> = Vec::new();
     queue_unknown_cards(&reader(), &view(), &mut |ids| again.push(ids)).expect("queued");
     assert!(again.is_empty(), "stored cards are not asked about again");
+}
+
+// ---- Styles ----
+
+/// What a page's style strip reads: key, matches, share and change.
+type StyleRead = (Option<String>, u32, f64, Option<f64>);
+
+fn read_styles(page: &MetagamePage) -> Vec<StyleRead> {
+    page.styles
+        .iter()
+        .map(|row| (row.key.clone(), row.matches, row.share, row.change))
+        .collect()
+}
+
+fn page_of(conn: &Connection, timeframe: Timeframe) -> MetagamePage {
+    let mut loading = |_: &str, _: u32| GlobalAnswer::Loading;
+    metagame_page(
+        conn,
+        None,
+        MetagameWindow::Timeframe(timeframe),
+        None,
+        NOW,
+        UTC,
+        &mut loading,
+    )
+    .expect("page")
+}
+
+#[test]
+fn page_styles_count_matches_without_an_archetype_as_unclassified() {
+    let dir = TestDir::new("metagame-styles-none");
+    let conn = db(&dir);
+    add_match(&conn, 1, "win", None);
+    add_match(&conn, 2, "loss", None);
+    add_match(&conn, 3, "win", None);
+    let page = page_of(&conn, Timeframe::Last30);
+    assert_eq!(page.total_matches, 3);
+    assert_eq!(page.styles.len(), 1);
+    assert_eq!(page.styles[0].key, None);
+    assert_eq!(page.styles[0].label, "Unclassified");
+    assert_eq!(page.styles[0].matches, page.total_matches);
+    assert_eq!(page.styles[0].share, 100.0);
+}
+
+#[test]
+fn page_styles_sum_to_the_total_and_tiles_carry_the_style() {
+    let dir = TestDir::new("metagame-styles-mixed");
+    let conn = db(&dir);
+    conn.execute("UPDATE archetypes SET super = 'control' WHERE id = 10", [])
+        .expect("style");
+    add_match(&conn, 1, "win", Some(10));
+    add_match(&conn, 2, "loss", Some(10));
+    add_match(&conn, 3, "win", Some(11));
+    add_match(&conn, 4, "win", None);
+    let page = page_of(&conn, Timeframe::Last30);
+    assert_eq!(
+        read_styles(&page),
+        vec![
+            (Some("control".to_string()), 2, 50.0, None),
+            (None, 2, 50.0, None),
+        ]
+    );
+    let sum: u32 = page.styles.iter().map(|row| row.matches).sum();
+    assert_eq!(sum, page.total_matches);
+    let tile_styles: Vec<(&str, Option<&str>)> = page
+        .tiles
+        .iter()
+        .map(|tile| (tile.name.as_str(), tile.style.as_deref()))
+        .collect();
+    assert_eq!(
+        tile_styles,
+        vec![("Qstorm", Some("control")), ("Qburn", None)]
+    );
+}
+
+/// Moves a match to `days` before NOW.
+fn started_days_ago(conn: &Connection, id: i64, days: i64) {
+    conn.execute(
+        "UPDATE matches SET started_at = ?2, last_activity_at = ?2 WHERE id = ?1",
+        params![id, NOW - days * DAY],
+    )
+    .expect("moved");
+}
+
+#[test]
+fn page_styles_change_against_the_window_before() {
+    let dir = TestDir::new("metagame-styles-change");
+    let conn = db(&dir);
+    conn.execute("UPDATE archetypes SET super = 'control' WHERE id = 10", [])
+        .expect("style");
+    // Last 7 days: one control, one unclassified.
+    add_match(&conn, 1, "win", Some(10));
+    add_match(&conn, 2, "win", None);
+    // The 7 days before: three control, one unclassified.
+    for id in 3..=5 {
+        add_match(&conn, id, "win", Some(10));
+        started_days_ago(&conn, id, 10);
+    }
+    add_match(&conn, 6, "win", None);
+    started_days_ago(&conn, 6, 10);
+    let week = page_of(&conn, Timeframe::Last7);
+    assert_eq!(
+        read_styles(&week),
+        vec![
+            (Some("control".to_string()), 1, 50.0, Some(-25.0)),
+            (None, 1, 50.0, Some(25.0)),
+        ]
+    );
+    // All time has no previous window.
+    let all = page_of(&conn, Timeframe::AllTime);
+    assert!(all.styles.iter().all(|row| row.change.is_none()));
+    assert_eq!(all.total_matches, 6);
+}
+
+#[test]
+fn arena_month_changes_against_the_month_before_unless_a_band_is_chosen() {
+    let dir = TestDir::new("metagame-arena-styles");
+    let conn = arena_db(&dir);
+    conn.execute("UPDATE archetypes SET super = 'control' WHERE id = 10", [])
+        .expect("style");
+    seed_arena(&conn);
+    // January: storm (control), burn and no archetype. December: storm.
+    let page = arena_page(&conn, MetagameWindow::Timeframe(Timeframe::Last30), None);
+    assert_eq!(
+        read_styles(&page),
+        vec![
+            (Some("control".to_string()), 1, 33.3, Some(-66.7)),
+            (None, 2, 66.7, Some(66.7)),
+        ]
+    );
+    let banded = arena_page(
+        &conn,
+        MetagameWindow::Timeframe(Timeframe::Last30),
+        Some(RankBand::Gold),
+    );
+    assert_eq!(banded.band.as_deref(), Some("gold"));
+    assert!(!banded.styles.is_empty());
+    assert!(banded.styles.iter().all(|row| row.change.is_none()));
+}
+
+#[test]
+fn the_month_before_rolls_back_over_january() {
+    assert_eq!(previous_month(2027, 1), (2026, 12));
+    assert_eq!(previous_month(2026, 12), (2026, 11));
+    assert_eq!(previous_month(2026, 3), (2026, 2));
 }

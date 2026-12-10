@@ -16,6 +16,7 @@ use decks::php_round;
 use decks::stats::Record;
 
 use crate::Source;
+use crate::supers::Super;
 
 /// The page's timeframes. The player's window is in local days; the global
 /// column reads the website's window of `global_days`.
@@ -86,6 +87,8 @@ pub struct Faced {
     pub retired: bool,
     /// A server archetype held as Custom by the offline download.
     pub offline_held: bool,
+    /// The archetype's style; `None` is Unclassified.
+    pub style: Option<Super>,
     pub record: Record,
 }
 
@@ -100,6 +103,8 @@ pub struct Tile {
     pub retired: bool,
     /// A server archetype held as Custom by the offline download.
     pub offline_held: bool,
+    /// The archetype's style; `None` is Unclassified.
+    pub style: Option<Super>,
     /// Matches against it; the win rate counts draws (0.x `MatchRecord`).
     pub record: Record,
     /// Percent of the format's complete matches in the window, one decimal.
@@ -148,6 +153,7 @@ pub fn tiles(faced: Vec<Faced>, total: u32, global: Option<&[(String, Option<f64
             source: one.source,
             retired: one.retired,
             offline_held: one.offline_held,
+            style: one.style,
             record: one.record,
             share,
             comparable,
@@ -393,8 +399,22 @@ mod tests {
             source,
             retired: false,
             offline_held: false,
+            style: None,
             record: Record::from_counts(wins, losses, draws),
         }
+    }
+
+    #[test]
+    fn tiles_carry_the_style() {
+        let mut one = faced(1, "Qone", Source::Downloaded, 1, 0, 0);
+        one.style = Some(Super::Control);
+        let out = tiles(
+            vec![one, faced(2, "Qtwo", Source::Downloaded, 1, 0, 0)],
+            2,
+            None,
+        );
+        let styles: Vec<Option<Super>> = out.iter().map(|tile| tile.style).collect();
+        assert_eq!(styles, [Some(Super::Control), None]);
     }
 
     #[test]

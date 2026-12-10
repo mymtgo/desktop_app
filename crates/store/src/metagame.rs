@@ -10,7 +10,7 @@
 use archetypes::metagame::{
     Faced, ListCard, SeenCard, SeenRow, Timeframe, TypicalCard, group_seen, mark_typical,
 };
-use archetypes::{Source, format_key, format_label};
+use archetypes::{Source, Super, format_key, format_label};
 use cards::tokens::TOKEN_RARITY;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 use chrono_tz::Tz;
@@ -41,6 +41,19 @@ pub fn metagame_window(timeframe: Timeframe, now_ms: i64, tz: Tz) -> Range {
         from_ms: local_midnight(first, tz),
         to_ms: end_of_day(today, tz),
     }
+}
+
+/// The window of the same length that ends 1 ms before `metagame_window`
+/// starts (the 7 or 30 local days before it); `None` for all time.
+pub fn previous_window(timeframe: Timeframe, now_ms: i64, tz: Tz) -> Option<Range> {
+    let days = timeframe.local_days()?;
+    let current = metagame_window(timeframe, now_ms, tz);
+    let current_first = local_day(current.from_ms, tz);
+    let first = current_first - Duration::days(i64::from(days));
+    Some(Range {
+        from_ms: local_midnight(first, tz),
+        to_ms: current.from_ms - 1,
+    })
 }
 
 /// The local year and month (1 to 12) of `ms` in `tz`.
@@ -157,6 +170,18 @@ pub struct MetagameData {
     pub faced: Vec<Faced>,
 }
 
+/// The window's matches per opponent style: each faced archetype's style
+/// with its matches, then the matches without an archetype as `None`, so
+/// the counts sum to `data.total`.
+pub fn styles_of(data: &MetagameData) -> Vec<(Option<Super>, u32)> {
+    let mut out: Vec<(Option<Super>, u32)> = Vec::new();
+    for one in &data.faced {
+        out.push((one.style, one.record.total));
+    }
+    out.push((None, data.without_archetype));
+    out
+}
+
 /// Complete matches of the format codes `?1` in the window `?2` to `?3`, of
 /// the account `?4` (every account of the platform `?5` when NULL), whose
 /// token is in the JSON array `?6` (any token when NULL).
@@ -255,7 +280,7 @@ pub fn metagame_data(
 
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT a.id, a.uuid, a.name, a.color_identity, a.source, a.retired_at IS NOT NULL,
-                SUM(m.outcome = 'win'), SUM(m.outcome = 'loss'), COUNT(*), a.offline_held
+                SUM(m.outcome = 'win'), SUM(m.outcome = 'loss'), COUNT(*), a.offline_held, a.super
          FROM listed_matches m
          JOIN match_archetypes ma ON ma.match_id = m.id AND ma.is_opponent = 1
          JOIN archetypes a ON a.id = ma.archetype_id
@@ -274,11 +299,13 @@ pub fn metagame_data(
             row.get::<_, u32>(7)?,
             row.get::<_, u32>(8)?,
             row.get::<_, bool>(9)?,
+            row.get::<_, Option<String>>(10)?,
         ))
     })?;
     let mut faced = Vec::new();
     for row in rows {
-        let (id, uuid, name, colors, source, retired, wins, losses, count, offline_held) = row?;
+        let (id, uuid, name, colors, source, retired, wins, losses, count, offline_held, style) =
+            row?;
         let source = Source::parse(&source)
             .ok_or_else(|| StoreError::Corrupt(format!("archetype source {source}")))?;
         faced.push(Faced {
@@ -289,6 +316,7 @@ pub fn metagame_data(
             source,
             retired,
             offline_held,
+            style: style.as_deref().and_then(Super::parse),
             record: Record::from_total(wins, losses, count),
         });
     }
@@ -907,6 +935,62 @@ mod tests {
         let mut expected = vec![MARCH_15 - 40 * DAY, MARCH_15 - DAY, MARCH_15];
         expected.sort();
         assert_eq!(starts, expected);
+    }
+
+    #[test]
+    fn previous_window_is_the_same_length_before() {
+        let tz: Tz = chrono_tz::America::New_York;
+        for timeframe in [Timeframe::Last7, Timeframe::Last30] {
+            let current = metagame_window(timeframe, MARCH_15, tz);
+            let before = previous_window(timeframe, MARCH_15, tz).expect("previous");
+            assert_eq!(before.to_ms + 1, current.from_ms);
+        }
+        let before = previous_window(Timeframe::Last7, MARCH_15, tz).expect("week");
+        assert_eq!(
+            window_days(before, tz),
+            Some(("2026-03-02".to_string(), "2026-03-08".to_string()))
+        );
+        let before = previous_window(Timeframe::Last30, MARCH_15, tz).expect("month");
+        assert_eq!(
+            window_days(before, tz),
+            Some(("2026-01-15".to_string(), "2026-02-13".to_string()))
+        );
+    }
+
+    #[test]
+    fn all_time_has_no_previous_window() {
+        assert_eq!(previous_window(Timeframe::AllTime, MARCH_15, UTC), None);
+    }
+
+    #[test]
+    fn metagame_data_reads_each_faced_style() {
+        let (_dir, conn) = db("metagame-styles");
+        let deck = deck(&conn, None, "CMODERN", None);
+        let version = version(&conn, deck);
+        let storm = downloaded(&conn, "Qstorm", "q-storm");
+        let burn = downloaded(&conn, "Qburn", "q-burn");
+        let range = metagame_window(Timeframe::Last30, MARCH_15, UTC);
+        conn.execute(
+            "UPDATE archetypes SET super = 'combo' WHERE id = ?1",
+            [storm],
+        )
+        .expect("style");
+        against(&conn, version, storm, "win", MARCH_15, &[]);
+        against(&conn, version, burn, "win", MARCH_15, &[]);
+        against(&conn, version, burn, "loss", MARCH_15, &[]);
+        complete(&conn, version, "win", MARCH_15);
+
+        let data = metagame_data(&conn, None, Platform::Mtgo, "modern", range, None).expect("data");
+        let read: Vec<(&str, Option<Super>)> = data
+            .faced
+            .iter()
+            .map(|f| (f.name.as_str(), f.style))
+            .collect();
+        assert_eq!(read, [("Qstorm", Some(Super::Combo)), ("Qburn", None)]);
+        assert_eq!(
+            styles_of(&data),
+            [(Some(Super::Combo), 1), (None, 2), (None, 1)]
+        );
     }
 
     #[test]

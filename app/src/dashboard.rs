@@ -21,7 +21,10 @@ use tauri::{AppHandle, Manager};
 
 use crate::bridge::lock;
 use crate::commands::{CommandError, Startup, off_async_workers, ready, storage};
-use crate::decks::{GameRecordView, RecordView, game_record_view, record_view, timeframe_ranges};
+use crate::decks::{
+    GameRecordView, RecordView, StyleRecordView, game_record_view, record_view, style_record_views,
+    timeframe_ranges,
+};
 use crate::leagues::{RunCardView, RunStateView, accounts_or_all, state_view};
 use crate::limited::{LimitedPicksView, PickSetOptionView};
 use crate::logging::Timer;
@@ -452,6 +455,9 @@ pub struct HomeDashboardView {
     pub results: Option<ResultsView>,
     pub league_results: Option<LeagueRunsView>,
     pub matchups: Option<Vec<TopMatchupRowView>>,
+    /// Against each style: the window's matches by opponent style, where
+    /// Top matchups shows; `None` with fewer than two styles.
+    pub styles: Option<Vec<StyleRecordView>>,
     pub your_colours: Option<Vec<ColourShareView>>,
     pub recent_matches: Option<Vec<HomeRecentMatchView>>,
     /// League in progress (spec 4.6): the Leagues page's run card, for a
@@ -659,6 +665,18 @@ fn matchups_view(
         });
     }
     Ok(Some(views))
+}
+
+/// Against each style: `None` with fewer than two styles in the window.
+fn styles_view(
+    conn: &Connection,
+    account: Option<i64>,
+    range: Range,
+    filter: &FormatFilter,
+) -> Result<Option<Vec<StyleRecordView>>, StoreError> {
+    let rows = numbers::style_spread(conn, account, range, filter)?;
+    let views = style_record_views(&rows);
+    Ok(if views.is_empty() { None } else { Some(views) })
 }
 
 /// Your colours (spec 4.4): the window's limited runs with known colours,
@@ -1060,6 +1078,11 @@ pub fn home_dashboard_view(
     } else {
         None
     };
+    let styles = if window_open && !limited_mode {
+        isolated("styles", || styles_view(conn, account, range, &filter))
+    } else {
+        None
+    };
     let your_colours = match &runs {
         Some(runs) if window_open && limited_mode => your_colours_view(runs, range),
         _ => None,
@@ -1120,6 +1143,7 @@ pub fn home_dashboard_view(
         results,
         league_results,
         matchups,
+        styles,
         your_colours,
         recent_matches,
         league,

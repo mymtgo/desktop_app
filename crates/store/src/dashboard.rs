@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use archetypes::Super;
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use decks::display_format;
@@ -1157,21 +1158,79 @@ pub struct MatchupSpread {
 fn matchup_spread_sql() -> String {
     format!(
         "SELECT a.id, a.name,
-       COUNT(DISTINCT CASE WHEN m.outcome = 'win' THEN m.id END),
-       COUNT(DISTINCT CASE WHEN m.outcome = 'loss' THEN m.id END),
-       COUNT(DISTINCT m.id) AS played,
+       {SPREAD_COUNTS},
        SUM(COUNT(DISTINCT m.id)) OVER () AS total
-FROM listed_matches m
+{source}
+GROUP BY a.id
+ORDER BY played DESC, a.name, a.id
+LIMIT ?4",
+        source = spread_source(5, 6)
+    )
+}
+
+/// The wins, losses and played columns of the opponent spread reads, as
+/// three select expressions (the last is `AS played`).
+const SPREAD_COUNTS: &str = "COUNT(DISTINCT CASE WHEN m.outcome = 'win' THEN m.id END),
+       COUNT(DISTINCT CASE WHEN m.outcome = 'loss' THEN m.id END),
+       COUNT(DISTINCT m.id) AS played";
+
+/// The `FROM` and `WHERE` of the opponent spread reads: account `?1`'s
+/// complete listed matches started from `?2` to `?3` with a game and an
+/// opponent archetype, in the format (mode bound to `?{mode}`, codes to
+/// `?{codes}`). Top matchups and the styles read share it.
+fn spread_source(mode: u32, codes: u32) -> String {
+    format!(
+        "FROM listed_matches m
 JOIN match_archetypes ma ON ma.match_id = m.id AND ma.is_opponent = 1
 JOIN archetypes a ON a.id = ma.archetype_id
 WHERE m.account_id = ?1 AND m.state = 'complete' AND m.started_at BETWEEN ?2 AND ?3
   AND EXISTS (SELECT 1 FROM games g WHERE g.match_id = m.id)
-  AND {by_format}
-GROUP BY a.id
-ORDER BY played DESC, a.name, a.id
-LIMIT ?4",
-        by_format = format_sql(5, 6)
+  AND {by_format}",
+        by_format = format_sql(mode, codes)
     )
+}
+
+/// The account's results by opponent style (`GROUP BY a.super`), every
+/// match of the window and format counted: no limit, so the rows add up to
+/// all of them. A match counts once per opponent archetype row, draws are
+/// played minus wins and losses, as in the Top matchups rows. `None` is
+/// Unclassified. Empty without an account.
+pub fn style_spread(
+    conn: &Connection,
+    account: Option<i64>,
+    range: Range,
+    format: &FormatFilter,
+) -> Result<Vec<(Option<Super>, Record)>, StoreError> {
+    let Some(account) = account else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT a.super,
+       {SPREAD_COUNTS}
+{source}
+GROUP BY a.super",
+        source = spread_source(4, 5)
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(
+        params![
+            account,
+            range.from_ms,
+            range.to_ms,
+            format.mode(),
+            format.codes_json()?
+        ],
+        |row| {
+            let style: Option<String> = row.get(0)?;
+            let record = Record::from_total(row.get(1)?, row.get(2)?, row.get(3)?);
+            Ok((style.as_deref().and_then(Super::parse), record))
+        },
+    )?;
+    let mut spread = Vec::new();
+    for row in rows {
+        spread.push(row?);
+    }
+    Ok(spread)
 }
 
 /// The Top matchups card (0.x `MatchupSpreadWidget`,
@@ -2839,6 +2898,97 @@ mod tests {
         assert_eq!(limited.total, 0);
         let none = matchup_spread(&conn, None, range, &FormatFilter::All).expect("spread");
         assert_eq!(none.total, 0);
+    }
+
+    fn set_style(conn: &Connection, archetype_id: i64, style: &str) {
+        conn.execute(
+            "UPDATE archetypes SET super = ?2 WHERE id = ?1",
+            params![archetype_id, style],
+        )
+        .expect("style");
+    }
+
+    #[test]
+    fn style_spread_counts_every_match_past_the_top_rows() {
+        let (_dir, conn) = db("dashboard-style-spread");
+        let (me, _, version) = setup(&conn);
+        let styles = [
+            Some("aggro"),
+            Some("aggro"),
+            Some("control"),
+            Some("control"),
+            Some("combo"),
+            None,
+            None,
+        ];
+        for (i, style) in styles.iter().enumerate() {
+            let opponent = archetype(&conn, &format!("Qarch {i}"));
+            if let Some(style) = style {
+                set_style(&conn, opponent, style);
+            }
+            against(&conn, &won(&conn, me, version, NOW - DAY), opponent);
+            if i == 0 {
+                against(&conn, &lost(&conn, me, version, NOW - DAY), opponent);
+            }
+        }
+        // A draw against an unclassified deck: played, neither won nor lost.
+        let drawn = outcome_at(&conn, me, version, "draw", NOW - DAY);
+        against(&conn, &drawn, archetype(&conn, "Qdraw"));
+        let (range, _) = week();
+        assert_eq!(
+            matchup_spread(&conn, Some(me), range, &FormatFilter::All)
+                .expect("spread")
+                .rows
+                .len(),
+            MATCHUP_SPREAD_LIMIT as usize
+        );
+        let rows = style_spread(&conn, Some(me), range, &FormatFilter::All).expect("styles");
+        let total: u32 = rows.iter().map(|(_, record)| record.total).sum();
+        assert_eq!(total, 9);
+        let of = |style: Option<archetypes::Super>| {
+            rows.iter()
+                .find(|(one, _)| *one == style)
+                .map(|(_, record)| *record)
+                .expect("style row")
+        };
+        assert_eq!(
+            of(Some(archetypes::Super::Aggro)),
+            Record::from_counts(2, 1, 0)
+        );
+        assert_eq!(
+            of(Some(archetypes::Super::Control)),
+            Record::from_counts(2, 0, 0)
+        );
+        assert_eq!(
+            of(Some(archetypes::Super::Combo)),
+            Record::from_counts(1, 0, 0)
+        );
+        assert_eq!(of(None), Record::from_counts(2, 0, 1));
+    }
+
+    #[test]
+    fn style_spread_follows_the_account_and_the_format() {
+        let (_dir, conn) = db("dashboard-style-spread-scope");
+        let (me, _, version) = setup(&conn);
+        let opponent = archetype(&conn, "Qarch");
+        against(&conn, &won(&conn, me, version, NOW - DAY), opponent);
+        let (range, _) = week();
+        assert!(
+            style_spread(&conn, None, range, &FormatFilter::All)
+                .expect("none")
+                .is_empty()
+        );
+        assert!(
+            style_spread(&conn, Some(me), range, &FormatFilter::Limited)
+                .expect("limited")
+                .is_empty()
+        );
+        assert_eq!(
+            style_spread(&conn, Some(me), range, &FormatFilter::All)
+                .expect("all")
+                .len(),
+            1
+        );
     }
 
     #[test]

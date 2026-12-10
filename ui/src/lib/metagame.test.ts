@@ -53,6 +53,7 @@ function tile(overrides: Partial<MetagameTileView> = {}): MetagameTileView {
     globalShare: 6.2,
     difference: 3.8,
     cards: [],
+    style: null,
     ...overrides,
   }
 }

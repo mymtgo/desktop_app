@@ -12,7 +12,7 @@ import { useDeckGameStats } from '@/lib/queries'
 
 // The deck Game Stats page (0.x `decks/GameStats`): every game and games 1
 // to 3, overall, on the play and on the draw, against every opponent or one
-// archetype.
+// archetype. Turns per game also split by the games won and the games lost.
 const { deckId, timeframe, setTimeframe } = useDeckPage()
 
 const ALL_OPPONENTS = '__all__'
@@ -75,6 +75,8 @@ function rateClass(value: number | null): string {
               <TableHead class="border-l border-border/60 text-right">Mulls/G</TableHead>
               <TableHead class="text-right">Opp Mulls/G</TableHead>
               <TableHead class="border-l border-border/60 text-right">Turns/G</TableHead>
+              <TableHead class="text-right">Turns/Win</TableHead>
+              <TableHead class="text-right">Turns/Loss</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -105,6 +107,12 @@ function rateClass(value: number | null): string {
                 </TableCell>
                 <TableCell class="border-l border-border/60 py-2 text-right text-muted-foreground tabular-nums">
                   {{ formatAverage(row.turns) }}
+                </TableCell>
+                <TableCell class="py-2 text-right text-muted-foreground tabular-nums">
+                  {{ formatAverage(row.turnsWon) }}
+                </TableCell>
+                <TableCell class="py-2 text-right text-muted-foreground tabular-nums">
+                  {{ formatAverage(row.turnsLost) }}
                 </TableCell>
               </TableRow>
             </template>

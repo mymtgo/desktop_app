@@ -72,6 +72,9 @@ export const keys = {
   /** A deck's Matchups page and drawer (archetypes spec section 12). */
   deckMatchups: (id: number, version: number | null, timeframe: string, bestOf: BestOfView | null) =>
     ['decks', 'matchups', id, version, timeframe, bestOf] as const,
+  /** A deck's record against each opponent style (under `['decks']`, so the same events refetch it). */
+  deckMatchupStyles: (id: number, version: number | null, timeframe: string, bestOf: BestOfView | null) =>
+    ['decks', 'matchupStyles', id, version, timeframe, bestOf] as const,
   deckMatchupDetail: (
     id: number,
     archetypeId: number,
@@ -91,6 +94,8 @@ export const keys = {
     ['decks', 'archetypeMatches', archetypeId, format, timeframe, query] as const,
   archetypeDeckMatchups: (archetypeId: number, format: string | null, timeframe: string) =>
     ['decks', 'archetypeMatchups', archetypeId, format, timeframe] as const,
+  archetypeDeckMatchupStyles: (archetypeId: number, format: string | null, timeframe: string) =>
+    ['decks', 'archetypeMatchupStyles', archetypeId, format, timeframe] as const,
   archetypeDeckTrends: (archetypeId: number, format: string | null, timeframe: string) =>
     ['decks', 'archetypeTrends', archetypeId, format, timeframe] as const,
   archetypeDeckCardStats: (archetypeId: number, format: string | null, query: CardStatsQuery) =>

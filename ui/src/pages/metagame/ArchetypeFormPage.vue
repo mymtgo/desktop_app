@@ -110,6 +110,7 @@ const ready = computed(() => (creating.value ? sourceMatchId.value === null || !
         :name="form.data.value.name"
         :format="form.data.value.format"
         :color-identity="form.data.value.colorIdentity"
+        :archetype-style="form.data.value.style"
         submit-label="Save Changes"
         :name-only="form.data.value.source === 'commander'"
         :cancel-to="archetypeDetailPath(form.data.value.id)"

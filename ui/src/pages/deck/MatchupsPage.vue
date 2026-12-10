@@ -4,6 +4,7 @@ import { nextTick, ref, watch } from 'vue'
 import { commands, type MatchupDetailView, type MatchupView } from '@/bindings'
 import MatchupDrawer from '@/components/decks/MatchupDrawer.vue'
 import MatchupScreenshot from '@/components/decks/MatchupScreenshot.vue'
+import StyleRecord from '@/components/decks/StyleRecord.vue'
 import MatchupSpread from '@/components/decks/MatchupSpread.vue'
 import TimeframeFilter from '@/components/decks/TimeframeFilter.vue'
 import { Button } from '@/components/ui/button'
@@ -14,7 +15,7 @@ import { useScreenshot } from '@/composables/useScreenshot'
 import { useToast } from '@/composables/useToast'
 import { errorMessage, unwrap } from '@/lib/commands'
 import { screenshotName } from '@/lib/matchups'
-import { useDeckMatchups } from '@/lib/queries'
+import { useDeckMatchups, useDeckMatchupStyles } from '@/lib/queries'
 import { timeframeLabel } from '@/lib/timeframes'
 
 // The deck Matchups page (0.x `decks/Matchups`): the spread, a row opens
@@ -23,6 +24,8 @@ import { timeframeLabel } from '@/lib/timeframes'
 const { deckId, version, timeframe, setTimeframe } = useDeckPage()
 const { bestOf, bo1Mode } = useDeckBestOfContext()
 const { data: matchups, error } = useDeckMatchups(deckId, version, timeframe, bestOf)
+
+const { data: styles } = useDeckMatchupStyles(deckId, version, timeframe, bestOf)
 
 const selected = ref<MatchupView | null>(null)
 watch([deckId, version, timeframe, bestOf], () => {
@@ -64,6 +67,7 @@ async function copyScreenshot(matchup: MatchupView) {
       </Button>
     </div>
 
+    <StyleRecord v-if="styles && !error" :styles="styles" />
     <p v-if="error" class="text-sm text-destructive">Could not load the matchups: {{ errorMessage(error) }}</p>
     <MatchupSpread
       v-else-if="matchups"

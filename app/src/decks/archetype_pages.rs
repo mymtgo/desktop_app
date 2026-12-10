@@ -19,7 +19,10 @@ use tauri::{AppHandle, Manager, State};
 use crate::bridge::lock;
 use crate::cards::stats::{CardStatsPayload, CardStatsQuery};
 use crate::commands::{AppState, CommandError, Startup, off_async_workers, ready, storage};
-use crate::decks::{FormatOptionView, RecordView, deck_best_of, record_view, timeframe_ranges};
+use crate::decks::{
+    FormatOptionView, RecordView, StyleRecordView, deck_best_of, record_view, style_record_views,
+    timeframe_ranges,
+};
 use crate::live::PER_PAGE;
 use crate::logging::Timer;
 use crate::matches::{MatchListQuery, match_filter, page_view};
@@ -185,6 +188,8 @@ pub struct MatchupView {
     pub otp_win_rate: u32,
     /// One decimal; `null` without turn counts.
     pub avg_turns: Option<f64>,
+    /// The archetype's style key; `null` is Unclassified.
+    pub style: Option<String>,
 }
 
 fn games_label(won: u32, lost: u32) -> String {
@@ -209,6 +214,7 @@ pub fn matchup_view(row: &MatchupRow) -> MatchupView {
         total_games: row.total_games,
         otp_win_rate: row.otp_win_rate,
         avg_turns: row.avg_turns,
+        style: row.style.map(|style| style.key().to_string()),
     }
 }
 
@@ -319,6 +325,9 @@ pub struct GameStatsRowView {
     pub mulligans: Option<f64>,
     pub opponent_mulligans: Option<f64>,
     pub turns: Option<f64>,
+    /// Turns per game over the games won, and over the games lost.
+    pub turns_won: Option<f64>,
+    pub turns_lost: Option<f64>,
 }
 
 /// An opponent archetype the Game Stats filter offers.
@@ -594,9 +603,43 @@ pub fn spread_views(
     range: Range,
     best_of: Option<store::BestOf>,
 ) -> Result<Vec<MatchupView>, CommandError> {
-    let versions = matchups::deck_version_ids(conn, deck_id, version).map_err(storage)?;
-    let rows = matchups::matchup_spread(conn, &versions, range, best_of).map_err(storage)?;
+    let rows = spread_rows(conn, deck_id, version, range, best_of)?;
     Ok(rows.iter().map(matchup_view).collect())
+}
+
+/// The stored matchup rows behind `spread_views`.
+fn spread_rows(
+    conn: &Connection,
+    deck_id: i64,
+    version: Option<i64>,
+    range: Range,
+    best_of: Option<store::BestOf>,
+) -> Result<Vec<MatchupRow>, CommandError> {
+    let versions = matchups::deck_version_ids(conn, deck_id, version).map_err(storage)?;
+    matchups::matchup_spread(conn, &versions, range, best_of).map_err(storage)
+}
+
+/// A deck's record by opponent style in a timeframe: the matchup rows added
+/// up per style, empty with fewer than two styles.
+pub fn matchup_styles(
+    conn: &Connection,
+    deck_id: i64,
+    version: Option<i64>,
+    timeframe: &str,
+    now_ms: i64,
+    tz: Tz,
+    best_of: Option<store::BestOf>,
+) -> Result<Vec<StyleRecordView>, CommandError> {
+    let (range, _previous) = timeframe_ranges(timeframe, now_ms, tz);
+    let rows = spread_rows(conn, deck_id, version, range, best_of)?;
+    Ok(styles_of_rows(&rows))
+}
+
+/// Matchup rows added up per opponent style, empty with fewer than two styles.
+fn styles_of_rows(rows: &[MatchupRow]) -> Vec<StyleRecordView> {
+    let styled: Vec<(Option<archetypes::Super>, decks::stats::Record)> =
+        rows.iter().map(|row| (row.style, row.record)).collect();
+    style_record_views(&styled)
 }
 
 /// One archetype's matchup in a timeframe (0.x `MatchupDetailController`).
@@ -644,6 +687,8 @@ pub fn game_stats(
                 mulligans: row.mulligans,
                 opponent_mulligans: row.opponent_mulligans,
                 turns: row.turns,
+                turns_won: row.turns_won,
+                turns_lost: row.turns_lost,
             })
             .collect(),
         opponents: opponents
@@ -742,10 +787,54 @@ pub fn archetype_matchups(
     now_ms: i64,
     tz: Tz,
 ) -> Result<Vec<MatchupView>, CommandError> {
+    let rows = archetype_spread_rows(
+        conn,
+        archetype_id,
+        format,
+        hide_archived,
+        timeframe,
+        now_ms,
+        tz,
+    )?;
+    Ok(rows.iter().map(matchup_view).collect())
+}
+
+/// The archetype Matchups tab's record by opponent style: the same rows as
+/// `archetype_matchups` added up per style, empty with fewer than two styles.
+pub fn archetype_matchup_styles(
+    conn: &Connection,
+    archetype_id: i64,
+    format: Option<&str>,
+    hide_archived: bool,
+    timeframe: &str,
+    now_ms: i64,
+    tz: Tz,
+) -> Result<Vec<StyleRecordView>, CommandError> {
+    let rows = archetype_spread_rows(
+        conn,
+        archetype_id,
+        format,
+        hide_archived,
+        timeframe,
+        now_ms,
+        tz,
+    )?;
+    Ok(styles_of_rows(&rows))
+}
+
+/// The stored matchup rows of every deck of an archetype in a timeframe.
+fn archetype_spread_rows(
+    conn: &Connection,
+    archetype_id: i64,
+    format: Option<&str>,
+    hide_archived: bool,
+    timeframe: &str,
+    now_ms: i64,
+    tz: Tz,
+) -> Result<Vec<MatchupRow>, CommandError> {
     let versions = tab_versions(conn, archetype_id, format, hide_archived)?;
     let (range, _previous) = timeframe_ranges(timeframe, now_ms, tz);
-    let rows = matchups::matchup_spread(conn, &versions, range, None).map_err(storage)?;
-    Ok(rows.iter().map(matchup_view).collect())
+    matchups::matchup_spread(conn, &versions, range, None).map_err(storage)
 }
 
 /// The archetype Card stats tab: Plan S's card stats over every version of
@@ -921,6 +1010,30 @@ pub fn deck_matchups(
 
 #[tauri::command]
 #[specta::specta]
+pub fn deck_matchup_styles(
+    id: u32,
+    version: Option<u32>,
+    timeframe: String,
+    best_of: Option<BestOfView>,
+    startup: State<'_, Startup>,
+) -> Result<Vec<StyleRecordView>, CommandError> {
+    let _timer = Timer::start("deck_matchup_styles");
+    let state = ready(&startup)?;
+    let conn = lock(&state.reader);
+    let kind = deck_best_of(&conn, i64::from(id), best_of)?;
+    matchup_styles(
+        &conn,
+        i64::from(id),
+        version.map(i64::from),
+        &timeframe,
+        crate::wall_clock_ms(),
+        state.timezone,
+        kind,
+    )
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn deck_matchup_detail(
     id: u32,
     archetype_id: u32,
@@ -1051,6 +1164,28 @@ pub fn archetype_deck_matchups(
     let state = ready(&startup)?;
     let hide = hides_archived(state)?;
     archetype_matchups(
+        &lock(&state.reader),
+        i64::from(archetype_id),
+        format.as_deref(),
+        hide,
+        &timeframe,
+        crate::wall_clock_ms(),
+        state.timezone,
+    )
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn archetype_deck_matchup_styles(
+    archetype_id: u32,
+    format: Option<String>,
+    timeframe: String,
+    startup: State<'_, Startup>,
+) -> Result<Vec<StyleRecordView>, CommandError> {
+    let _timer = Timer::start("archetype_deck_matchup_styles");
+    let state = ready(&startup)?;
+    let hide = hides_archived(state)?;
+    archetype_matchup_styles(
         &lock(&state.reader),
         i64::from(archetype_id),
         format.as_deref(),
@@ -1741,6 +1876,7 @@ mod tests {
             (spread[0].archetype_id, spread[0].matches),
             (seeded.opponent, 2)
         );
+        assert_eq!(spread[0].style, None);
 
         let stats = archetype_card_stats(
             &conn,
@@ -1829,5 +1965,109 @@ mod tests {
         assert_eq!(read(Some(BestOfView::Bo1)), 1);
         assert_eq!(read(Some(BestOfView::Bo3)), 0);
         assert_eq!(read(None), 1);
+    }
+
+    #[test]
+    fn deck_matchup_styles_follow_best_of() {
+        let (_dir, conn, seeded) = database("deck-matchup-styles");
+        conn.execute_batch(
+            "UPDATE accounts SET platform = 'arena', arena_user_id = 'Qarena-id';
+             UPDATE matches SET game_structure = 'bo1';
+             UPDATE archetypes SET super = 'aggro' WHERE name = 'Qrakdos';",
+        )
+        .expect("arena");
+        let control = insert(
+            &conn,
+            "INSERT INTO archetypes (uuid, name, format, source, created_at, updated_at, super)
+             VALUES ('q-control', 'Qcontrol', 'modern', 'manual', 0, 0, 'control')
+             RETURNING id",
+            [],
+        );
+        let version: i64 = insert(
+            &conn,
+            "SELECT deck_version_id FROM matches WHERE id = ?1",
+            [seeded.matches[0]],
+        );
+        let account: i64 = insert(&conn, "SELECT id FROM accounts", []);
+        // Two more matches of the deck's version against the control deck:
+        // one Bo1, one Bo3.
+        for (n, structure) in ["bo1", "bo3"].into_iter().enumerate() {
+            let id = insert(
+                &conn,
+                "INSERT INTO matches (token, account_id, source, format, state, outcome,
+                     started_at, last_activity_at, revision, derived_version, deck_version_id,
+                     game_structure)
+                 VALUES ('q-extra-' || ?1, ?2, 'log', 'CMODERN', 'complete', 'loss', ?3, ?3, 1, 1,
+                         ?4, ?5)
+                 RETURNING id",
+                (n as i64, account, NOW - DAY, version, structure),
+            );
+            conn.execute(
+                "INSERT INTO match_archetypes (match_id, is_opponent, archetype_id, confidence)
+                 VALUES (?1, 1, ?2, 1.0)",
+                (id, control),
+            )
+            .expect("seat");
+            conn.execute(
+                "INSERT INTO games (match_id, game_number, result, end_reason, on_play)
+                 VALUES (?1, 1, 'loss', 'win', 1)",
+                [id],
+            )
+            .expect("game");
+        }
+        let read = |best_of| {
+            let kind = deck_best_of(&conn, seeded.decks[0], best_of).expect("kind");
+            matchup_styles(&conn, seeded.decks[0], None, "alltime", NOW, UTC, kind).expect("styles")
+        };
+        let all = read(None);
+        let keys: Vec<Option<&str>> = all.iter().map(|row| row.key.as_deref()).collect();
+        assert_eq!(keys, [Some("aggro"), Some("control")]);
+        assert_eq!((all[0].matches, all[1].matches), (1, 2));
+        assert_eq!(all[0].record, "1 - 0");
+        let one = read(Some(BestOfView::Bo1));
+        assert_eq!((one[0].matches, one[1].matches), (1, 1));
+        assert_eq!(one[1].label, "Control");
+        // Bo3 holds only the control match: one style, nothing to compare.
+        assert!(read(Some(BestOfView::Bo3)).is_empty());
+    }
+
+    #[test]
+    fn archetype_matchup_styles_add_up_each_style() {
+        let (_dir, conn, seeded) = database("archetype-matchup-styles");
+        conn.execute(
+            "UPDATE archetypes SET super = 'aggro' WHERE id = ?1",
+            [seeded.opponent],
+        )
+        .expect("style");
+        let styles_of = |conn: &Connection| {
+            archetype_matchup_styles(conn, seeded.mine, None, true, "alltime", NOW, UTC)
+                .expect("styles")
+        };
+        let spread = archetype_matchups(&conn, seeded.mine, None, true, "alltime", NOW, UTC)
+            .expect("spread");
+        assert_eq!(spread[0].style.as_deref(), Some("aggro"));
+        // One style tells the player nothing.
+        assert!(styles_of(&conn).is_empty());
+
+        // Move one of the two matches to a control opponent.
+        let control = insert(
+            &conn,
+            "INSERT INTO archetypes (uuid, name, format, source, created_at, updated_at, super)
+             VALUES ('q-control', 'Qcontrol', 'modern', 'manual', 0, 0, 'control')
+             RETURNING id",
+            [],
+        );
+        conn.execute(
+            "UPDATE match_archetypes SET archetype_id = ?1
+             WHERE is_opponent = 1 AND match_id = (
+                 SELECT MIN(match_id) FROM match_archetypes
+                 WHERE is_opponent = 1 AND archetype_id = ?2)",
+            (control, seeded.opponent),
+        )
+        .expect("move");
+        let styles = styles_of(&conn);
+        let keys: Vec<Option<&str>> = styles.iter().map(|row| row.key.as_deref()).collect();
+        assert_eq!(keys, [Some("aggro"), Some("control")]);
+        assert_eq!((styles[0].matches, styles[1].matches), (1, 1));
     }
 }

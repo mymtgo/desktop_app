@@ -11,6 +11,7 @@ import MostPickedCard from '@/components/dashboard/MostPickedCard.vue'
 import RecentCard from '@/components/dashboard/RecentCard.vue'
 import RecentMatchesCard from '@/components/dashboard/RecentMatchesCard.vue'
 import ResultsCard from '@/components/dashboard/ResultsCard.vue'
+import StylesCard from '@/components/dashboard/StylesCard.vue'
 import TopMatchupsCard from '@/components/dashboard/TopMatchupsCard.vue'
 import YourColoursCard from '@/components/dashboard/YourColoursCard.vue'
 import RankCard from '@/components/rank/RankCard.vue'
@@ -130,6 +131,7 @@ function chooseFormat(value: string) {
           :limited="format === 'limited'"
         />
         <TopMatchupsCard v-if="dashboard.matchups" :matchups="dashboard.matchups" />
+        <StylesCard v-if="dashboard.styles" :styles="dashboard.styles" />
         <YourColoursCard v-if="dashboard.yourColours" :colours="dashboard.yourColours" />
         <!-- On Arena the rank cards take the main column, so recent matches move right. -->
         <RecentMatchesCard

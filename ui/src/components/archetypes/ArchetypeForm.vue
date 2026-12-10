@@ -12,12 +12,15 @@ import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ARCHETYPE_FORMATS, NAME_MAX, formCards, formProblem, submitButtonLabel } from '@/lib/archetypes'
 import { errorMessage, unwrap } from '@/lib/commands'
+import { STYLE_OPTIONS, styleBackground } from '@/lib/styles'
 
 const props = withDefaults(
   defineProps<{
     name?: string
     format?: string | null
     colorIdentity?: string | null
+    /** The stored style key; empty on a create and on a custom archetype that has none yet. */
+    archetypeStyle?: string | null
     submitLabel: string
     prefill?: PrefillView | null
     requireCards?: boolean
@@ -28,13 +31,14 @@ const props = withDefaults(
     /** The server's refusal of the last submit. */
     serverError?: string | null
   }>(),
-  { name: '', format: null, colorIdentity: null, prefill: null, requireCards: false, nameOnly: false, submitting: false, serverError: null },
+  { name: '', format: null, colorIdentity: null, archetypeStyle: null, prefill: null, requireCards: false, nameOnly: false, submitting: false, serverError: null },
 )
 
 const emit = defineEmits<{ submit: [form: ArchetypeFormInput] }>()
 
 const name = ref(props.name)
 const format = ref(props.prefill?.format ?? props.format ?? '')
+const style = ref(props.archetypeStyle ?? '')
 const colorIdentity = ref<string | null>(props.prefill?.cards.colorIdentity ?? props.colorIdentity)
 const cards = ref<ResolvedCardView[]>(props.prefill?.cards.cards ?? [])
 const sourceMatchId = ref<number | null>(props.prefill?.sourceMatchId ?? null)
@@ -46,7 +50,13 @@ let skipNextScan = props.prefill !== null
 
 const label = computed(() => submitButtonLabel(props.requireCards, cards.value.length, props.submitLabel))
 const problem = computed(() =>
-  formProblem({ name: name.value, format: format.value, cardCount: cards.value.length, requireCards: props.requireCards }),
+  formProblem({
+    name: name.value,
+    format: format.value,
+    style: style.value,
+    styleRequired: !props.nameOnly,
+    cardCount: cards.value.length, requireCards: props.requireCards,
+  }),
 )
 
 function applyResolved(data: { cards: ResolvedCardView[]; colorIdentity: string | null }) {
@@ -86,6 +96,7 @@ function submit() {
     name: name.value.trim(),
     format: format.value,
     colorIdentity: colorIdentity.value,
+    style: props.nameOnly ? null : style.value,
     cards: formCards(cards.value),
     sourceMatchId: sourceMatchId.value,
     incomplete: incomplete.value,
@@ -109,6 +120,21 @@ function submit() {
           </SelectTrigger>
           <SelectContent>
             <SelectItem v-for="option in ARCHETYPE_FORMATS" :key="option.value" :value="option.value">{{ option.label }}</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+
+      <div>
+        <Label for="archetype-style">Style</Label>
+        <Select :model-value="style || undefined" @update:model-value="(value) => (style = String(value ?? ''))">
+          <SelectTrigger id="archetype-style" class="mt-1.5 w-full">
+            <SelectValue placeholder="Select style..." />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem v-for="option in STYLE_OPTIONS" :key="option.value" :value="option.value">
+              <span class="size-2 shrink-0 rounded-full" :class="styleBackground(option.value)" aria-hidden="true" />
+              {{ option.label }}
+            </SelectItem>
           </SelectContent>
         </Select>
       </div>

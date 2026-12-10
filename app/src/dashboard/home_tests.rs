@@ -488,6 +488,47 @@ fn an_empty_or_unknown_format_reads_as_the_format_last_played() {
 }
 
 #[test]
+fn dashboard_styles_hidden_in_limited_mode() {
+    let (_dir, conn) = db("home-styles");
+    let me = seed(&conn);
+    // One style only: nothing to compare.
+    assert_eq!(view(&conn, "week", "modern").styles, None);
+    conn.execute(
+        "UPDATE archetypes SET super = 'aggro' WHERE name = 'Qeldrazi'",
+        [],
+    )
+    .expect("style");
+    let control = archetype(&conn, "Qcontrol");
+    conn.execute(
+        "UPDATE archetypes SET super = 'control' WHERE id = ?1",
+        [control],
+    )
+    .expect("style");
+    played(
+        &conn,
+        me,
+        None,
+        "q-m3",
+        "CMODERN",
+        "win",
+        NOW - HOUR,
+        &["win"],
+    );
+    faced(&conn, "q-m3", control);
+    let modern = view(&conn, "week", "modern");
+    let styles = modern.styles.as_ref().expect("styles");
+    let keys: Vec<Option<&str>> = styles.iter().map(|row| row.key.as_deref()).collect();
+    assert_eq!(keys, [Some("aggro"), Some("control")]);
+    assert_eq!((styles[0].matches, styles[0].record.as_str()), (2, "1 - 1"));
+    assert_eq!(
+        (styles[1].label.as_str(), styles[1].win_rate),
+        ("Control", 100)
+    );
+    assert_eq!(view(&conn, "week", "limited").styles, None);
+    assert_eq!(view(&conn, "2020-01-01..2020-01-07", "modern").styles, None);
+}
+
+#[test]
 fn an_empty_window_hides_the_window_cards_and_keeps_the_standing_ones() {
     let (_dir, conn) = db("home-empty-window");
     seed(&conn);

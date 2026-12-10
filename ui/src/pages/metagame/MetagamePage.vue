@@ -7,6 +7,7 @@ import { Search, Settings2, Shapes } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SegmentedControl from '@/components/SegmentedControl.vue'
+import StyleStrip from '@/components/metagame/StyleStrip.vue'
 import ArchetypeTile from '@/components/metagame/ArchetypeTile.vue'
 import CopyImageButton from '@/components/metagame/CopyImageButton.vue'
 import MonthSwitch from '@/components/metagame/MonthSwitch.vue'
@@ -180,6 +181,7 @@ const notice = computed(() => (page.value && !isArena.value ? globalNotice(page.
             <span> · {{ page.totalMatches }} {{ page.totalMatches === 1 ? 'match' : 'matches' }}</span>
           </p>
         </header>
+        <StyleStrip :styles="page.styles" />
         <p v-if="page.tiles.length === 0" class="py-8 text-center text-sm text-muted-foreground">
           No opponent archetypes in this window.
         </p>

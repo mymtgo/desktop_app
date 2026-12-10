@@ -37,6 +37,7 @@ function matchup(name: string, overrides: Partial<MatchupView> = {}): MatchupVie
     totalGames: 2,
     otpWinRate: 50,
     avgTurns: null,
+    style: null,
     ...overrides,
   }
 }
@@ -55,6 +56,12 @@ describe('the matchup spread (0.x MatchupSpreadTable)', () => {
     const list = [matchup('Qa', { matchWins: 3, avgTurns: null }), matchup('Qb', { matchWins: 1, avgTurns: 7.5 })]
     expect(sortMatchups(list, { key: 'record', desc: true })[0].name).toBe('Qa')
     expect(sortMatchups(list, { key: 'avg_turns', desc: true })[0].name).toBe('Qb')
+  })
+
+  it('sorts the style in the fixed style order, Unclassified last, ascending first', () => {
+    const list = [matchup('Qa', { style: null }), matchup('Qb', { style: 'control' }), matchup('Qc', { style: 'aggro' })]
+    expect(nextSpreadSort({ key: 'matches', desc: true }, 'style')).toEqual({ key: 'style', desc: false })
+    expect(sortMatchups(list, { key: 'style', desc: false }).map((m) => m.name)).toEqual(['Qc', 'Qb', 'Qa'])
   })
 
   it('puts archetypes faced fewer than four times below a divider', () => {
@@ -109,6 +116,8 @@ function statRow(group: string, split: string, wins = 0, losses = 0): GameStatsR
     mulligans: null,
     opponentMulligans: null,
     turns: null,
+    turnsWon: null,
+    turnsLost: null,
   }
 }
 

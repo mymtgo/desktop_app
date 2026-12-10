@@ -34,12 +34,15 @@ pub struct NewManualArchetype {
     pub incomplete: bool,
     pub source_match_id: Option<i64>,
     pub cards: Vec<ManualCard>,
+    /// The player's style for it (required for a custom archetype).
+    pub style: archetypes::Super,
     pub now_ms: i64,
 }
 
 const FALLBACK_EDIT: &str = "Fallback archetypes cannot be edited.";
 const MANUAL_ONLY_EDIT: &str = "Only manual archetypes can be edited.";
 const MANUAL_ONLY_VARIANTS: &str = "Variants exist only for manual archetypes.";
+const STYLE_REQUIRED: &str = "The style field is required.";
 const COMMANDER_NO_FORMAT: &str = "A commander archetype's format comes from its commander.";
 const NOT_THIS_VARIANT: &str = "Variant does not belong to this archetype.";
 
@@ -199,8 +202,8 @@ pub(super) fn create(
     let cards = usable_cards(tx, &new.cards)?;
     tx.prepare_cached(
         "INSERT INTO archetypes (uuid, name, format, color_identity, source,
-             source_match_id, incomplete, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'manual', ?5, ?6, ?7, ?7)",
+             source_match_id, incomplete, super, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, 'manual', ?5, ?6, ?7, ?8, ?8)",
     )?
     .execute(params![
         new.uuid,
@@ -209,6 +212,7 @@ pub(super) fn create(
         archetypes::normalize_colors(new.color_identity.as_deref()),
         new.source_match_id,
         new.incomplete,
+        new.style.key(),
         new.now_ms
     ])?;
     let id = tx.last_insert_rowid();
@@ -223,15 +227,29 @@ pub(super) fn create(
     Ok(done(matches, Vec::new()))
 }
 
+/// What `ArchetypeEdit::UpdateManual` carries, borrowed.
+pub(super) struct ManualUpdate<'a> {
+    pub name: &'a str,
+    pub format: &'a str,
+    pub color_identity: Option<&'a str>,
+    pub variant: Option<&'a [ManualCard]>,
+    pub style: Option<archetypes::Super>,
+    pub now_ms: i64,
+}
+
 pub(super) fn update(
     tx: &Transaction,
     id: i64,
-    name: &str,
-    format: &str,
-    color_identity: Option<&str>,
-    variant: Option<&[ManualCard]>,
-    now_ms: i64,
+    fields: &ManualUpdate,
 ) -> Result<ArchetypeEditOutcome, StoreError> {
+    let ManualUpdate {
+        name,
+        format,
+        color_identity,
+        variant,
+        style,
+        now_ms,
+    } = *fields;
     let Some(row) = head(tx, id)? else {
         return Ok(ArchetypeEditOutcome::NotFound);
     };
@@ -239,11 +257,15 @@ pub(super) fn update(
         return Ok(refused(FALLBACK_EDIT));
     }
     if row.source == "commander" {
+        // A commander row's style is never asked for and never written.
         return update_commander(tx, id, name, format, color_identity, variant, now_ms);
     }
     if row.source != "manual" {
         return Ok(refused(MANUAL_ONLY_EDIT));
     }
+    let Some(style) = style else {
+        return Ok(refused(STYLE_REQUIRED));
+    };
     let mut new_list = Vec::new();
     if let Some(cards) = variant {
         new_list = usable_cards(tx, cards)?;
@@ -258,7 +280,8 @@ pub(super) fn update(
         }
     }
     tx.prepare_cached(
-        "UPDATE archetypes SET name = ?2, format = ?3, color_identity = ?4, updated_at = ?5
+        "UPDATE archetypes SET name = ?2, format = ?3, color_identity = ?4, updated_at = ?5,
+             super = ?6
          WHERE id = ?1",
     )?
     .execute(params![
@@ -266,7 +289,8 @@ pub(super) fn update(
         name,
         format.to_lowercase(),
         archetypes::normalize_colors(color_identity),
-        now_ms
+        now_ms,
+        style.key()
     ])?;
     if !new_list.is_empty() {
         let list = next_list(tx, id)?;
@@ -511,6 +535,7 @@ mod tests {
             incomplete: source.is_some(),
             source_match_id: source,
             cards,
+            style: archetypes::Super::Aggro,
             now_ms: NOW,
         }
     }
@@ -574,6 +599,7 @@ mod tests {
             format: "modern".to_string(),
             color_identity: None,
             variant: cards,
+            style: Some(archetypes::Super::Aggro),
             now_ms: NOW + 1,
         }
     }
@@ -1097,6 +1123,92 @@ mod tests {
         );
     }
 
+    fn style_of(conn: &Connection, id: i64) -> Option<String> {
+        conn.query_row("SELECT super FROM archetypes WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .expect("super")
+    }
+
+    fn update_with_style(id: i64, style: Option<archetypes::Super>) -> ArchetypeEdit {
+        ArchetypeEdit::UpdateManual {
+            id,
+            name: "Qstyled".to_string(),
+            format: "modern".to_string(),
+            color_identity: None,
+            variant: None,
+            style,
+            now_ms: NOW + 2,
+        }
+    }
+
+    #[test]
+    fn create_writes_the_style() {
+        let (_dir, mut conn) = db("manual-create-style");
+        let mut new = new_manual("Qstyle", Vec::new(), None);
+        new.style = archetypes::Super::Combo;
+        let (_, id) = create(&mut conn, new);
+        assert_eq!(style_of(&conn, id), Some("combo".to_string()));
+    }
+
+    #[test]
+    fn update_writes_the_style() {
+        let (_dir, mut conn) = db("manual-update-style");
+        let id = manual_with_list(&mut conn);
+        let outcome = edit_archetypes(
+            &mut conn,
+            &update_with_style(id, Some(archetypes::Super::Ramp)),
+        )
+        .expect("update");
+        assert_eq!(outcome, done(Vec::new(), Vec::new()));
+        assert_eq!(style_of(&conn, id), Some("ramp".to_string()));
+    }
+
+    #[test]
+    fn update_without_a_style_is_refused_on_a_manual_row() {
+        let (_dir, mut conn) = db("manual-update-no-style");
+        let id = manual_with_list(&mut conn);
+        let name_before: String = conn
+            .query_row("SELECT name FROM archetypes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .expect("name");
+        assert_eq!(
+            edit_archetypes(&mut conn, &update_with_style(id, None)).expect("update"),
+            refused("The style field is required.")
+        );
+        let name_after: String = conn
+            .query_row("SELECT name FROM archetypes WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .expect("name");
+        assert_eq!(name_before, name_after, "nothing was written");
+        assert_eq!(
+            style_of(&conn, id),
+            Some("aggro".to_string()),
+            "style untouched"
+        );
+    }
+
+    #[test]
+    fn a_commander_rename_leaves_the_style_null() {
+        let (_dir, mut conn) = db("commander-rename-style");
+        let id = commander(&conn, "q-cs", "historic_brawl");
+        let mut edit = commander_edit(id, "Qrenamed", Some("WB"));
+        if let ArchetypeEdit::UpdateManual { style, .. } = &mut edit {
+            *style = Some(archetypes::Super::Aggro);
+        }
+        assert_eq!(
+            edit_archetypes(&mut conn, &edit).expect("rename"),
+            done(Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            style_of(&conn, id),
+            None,
+            "a commander row's style stays null"
+        );
+    }
+
     // ---- UpdateArchetypeMetaTest, UpdateControllerTest ----
 
     #[test]
@@ -1109,6 +1221,7 @@ mod tests {
             format: "Legacy".to_string(),
             color_identity: Some("BU".to_string()),
             variant: None,
+            style: Some(archetypes::Super::Aggro),
             now_ms: NOW + 5,
         };
         assert_eq!(
@@ -1241,6 +1354,7 @@ mod tests {
             format: "historic_brawl".to_string(),
             color_identity: colours.map(str::to_string),
             variant: None,
+            style: None,
             now_ms: NOW + 1,
         }
     }
@@ -1318,6 +1432,7 @@ mod tests {
             format: "historic_brawl".to_string(),
             color_identity: Some("WB".to_string()),
             variant: Some(vec![mc(1, Some("o1"), 1, false)]),
+            style: None,
             now_ms: NOW + 1,
         };
         assert_eq!(

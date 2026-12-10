@@ -32,6 +32,7 @@ import {
   manageUrlQuery,
   readRememberedFilters,
   sourceBadge,
+  styleBadge,
   useManageArchetypes,
   writeRememberedFilters,
   type ManageSource,
@@ -191,6 +192,7 @@ async function confirmDelete() {
               <div class="flex items-center gap-2">
                 <RouterLink :to="archetypeDetailPath(row.id)" class="font-medium hover:underline">{{ row.name }}</RouterLink>
                 <Badge v-if="sourceBadge(row.source, row.retired, row.offlineHeld)" variant="outline">{{ sourceBadge(row.source, row.retired, row.offlineHeld) }}</Badge>
+                <Badge v-if="styleBadge(row)" variant="outline">{{ styleBadge(row) }}</Badge>
                 <Badge v-if="row.incomplete" variant="outline">Incomplete</Badge>
               </div>
             </TableCell>

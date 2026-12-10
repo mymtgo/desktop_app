@@ -2,6 +2,7 @@
 //! `AggregateGameStats` and `GameStatsController`): wins, losses, win rate
 //! and averages for every game and for games 1 to 3, overall, on the play
 //! and on the draw, optionally against one opponent archetype (by uuid).
+//! Turns per game are also split by the games won and the games lost.
 
 use decks::php_round;
 use decks::stats::Range;
@@ -83,6 +84,9 @@ pub struct GameStatsRow {
     pub mulligans: Option<f64>,
     pub opponent_mulligans: Option<f64>,
     pub turns: Option<f64>,
+    /// Turns per game over the games won, and over the games lost.
+    pub turns_won: Option<f64>,
+    pub turns_lost: Option<f64>,
 }
 
 /// One game read for the table.
@@ -189,6 +193,13 @@ pub fn game_stats(
                 mulligans: average(scoped.iter().map(|game| game.mulligans)),
                 opponent_mulligans: average(scoped.iter().map(|game| game.opponent_mulligans)),
                 turns: average(scoped.iter().map(|game| game.turns)),
+                turns_won: average(scoped.iter().filter(|game| game.won).map(|game| game.turns)),
+                turns_lost: average(
+                    scoped
+                        .iter()
+                        .filter(|game| !game.won)
+                        .map(|game| game.turns),
+                ),
             });
         }
     }
@@ -428,8 +439,54 @@ mod tests {
                 mulligans: None,
                 opponent_mulligans: None,
                 turns: None,
+                turns_won: None,
+                turns_lost: None,
             }
         );
+    }
+
+    #[test]
+    fn turns_are_also_averaged_over_the_games_won_and_lost() {
+        let (_dir, conn) = db("game-stats-turns-by-result");
+        let deck = deck(&conn, None, "CMODERN", None);
+        let version = version(&conn, deck);
+        let qburn = archetype(&conn, "Qburn", "modern", None);
+        let game = |result, on_play, turns| Game {
+            turns,
+            ..g(result, on_play)
+        };
+        against(
+            &conn,
+            version,
+            qburn,
+            "win",
+            MARCH_15,
+            &[
+                game("win", true, Some(5)),
+                game("loss", false, Some(9)),
+                game("win", true, Some(7)),
+            ],
+        );
+        against(
+            &conn,
+            version,
+            qburn,
+            "loss",
+            MARCH_15,
+            &[game("loss", false, Some(10)), game("loss", true, None)],
+        );
+
+        let rows = all(&conn, deck);
+        let overall = row(&rows, GameGroup::AllGames, PlaySplit::Overall);
+        assert_eq!(overall.turns, Some(7.75));
+        assert_eq!(overall.turns_won, Some(6.0));
+        assert_eq!(overall.turns_lost, Some(9.5));
+        let first = row(&rows, GameGroup::Game1, PlaySplit::Overall);
+        assert_eq!(first.turns_won, Some(5.0));
+        assert_eq!(first.turns_lost, Some(10.0));
+        let third = row(&rows, GameGroup::Game3, PlaySplit::Overall);
+        assert_eq!(third.turns_won, Some(7.0));
+        assert_eq!(third.turns_lost, None);
     }
 
     // "computes win_rate as a percentage with one decimal".

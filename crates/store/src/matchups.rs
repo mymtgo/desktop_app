@@ -44,6 +44,8 @@ pub struct MatchupRow {
     pub otp_win_rate: u32,
     /// Turns per game over games that know them, one decimal.
     pub avg_turns: Option<f64>,
+    /// The archetype's style; `None` is Unclassified.
+    pub style: Option<archetypes::Super>,
 }
 
 /// Version ids as SQLite's JSON array text, for `json_each`.
@@ -77,7 +79,7 @@ pub fn deck_version_ids(
 /// game numbers).
 const SPREAD: &str = "
 WITH pairs AS (
-    SELECT a.id AS archetype_id, a.name AS name, a.color_identity AS colors,
+    SELECT a.id AS archetype_id, a.name AS name, a.color_identity AS colors, a.super AS style,
            m.id AS match_id, m.outcome AS outcome
     FROM deck_versions v
     JOIN listed_matches m ON m.deck_version_id = v.id
@@ -100,7 +102,8 @@ gs AS (
 SELECT p.archetype_id, p.name, p.colors,
        SUM(p.outcome = 'win'), SUM(p.outcome = 'loss'), COUNT(*),
        SUM(gs.won), SUM(gs.lost), SUM(gs.decided),
-       SUM(gs.otp_won), SUM(gs.otp_decided), SUM(gs.turns), SUM(gs.with_turns)
+       SUM(gs.otp_won), SUM(gs.otp_decided), SUM(gs.turns), SUM(gs.with_turns),
+       MAX(p.style)
 FROM pairs p JOIN gs ON gs.match_id = p.match_id
 GROUP BY p.archetype_id";
 
@@ -126,6 +129,7 @@ pub fn matchup_spread(
             let with_turns: i64 = row.get(12)?;
             let otp_won: u32 = row.get(9)?;
             let otp_decided: u32 = row.get(10)?;
+            let style: Option<String> = row.get(13)?;
             Ok(MatchupRow {
                 archetype_id: row.get(0)?,
                 name: row.get(1)?,
@@ -143,6 +147,7 @@ pub fn matchup_spread(
                 } else {
                     None
                 },
+                style: style.as_deref().and_then(archetypes::Super::parse),
             })
         },
     )?;
@@ -1090,6 +1095,25 @@ mod tests {
     }
 
     #[test]
+    fn matchup_spread_reads_the_opponent_style() {
+        let (_dir, conn) = db("spread-style");
+        let version = version(&conn, deck(&conn, None, "CMODERN", None));
+        let styled = archetype(&conn, "Qstyled", "modern", None);
+        let plain = archetype(&conn, "Qplain", "modern", None);
+        conn.execute(
+            "UPDATE archetypes SET super = 'combo' WHERE id = ?1",
+            [styled],
+        )
+        .expect("style");
+        against(&conn, version, styled, "win", MARCH_15, &[g("win", true)]);
+        against(&conn, version, plain, "win", MARCH_15, &[g("win", true)]);
+        let rows = spread_of(&conn, version);
+        let style_of = |name: &str| rows.iter().find(|row| row.name == name).expect(name).style;
+        assert_eq!(style_of("Qstyled"), Some(archetypes::Super::Combo));
+        assert_eq!(style_of("Qplain"), None);
+    }
+
+    #[test]
     fn a_matchup_spread_reads_one_kind() {
         let (_dir, conn) = db("spread-kinds");
         let deck = deck(&conn, None, "Standard", None);
@@ -1328,6 +1352,7 @@ mod tests {
                 total_games: 0,
                 otp_win_rate: 0,
                 avg_turns: None,
+                style: None,
             })
             .collect()
     }

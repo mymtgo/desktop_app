@@ -530,6 +530,7 @@ SELECT ar.id AS archetype_id,
        ar.format AS format,
        ar.color_identity AS colors,
        ar.source AS source,
+       ar.super AS super,
        (SELECT COUNT(*) FROM match_archetypes ma
         JOIN listed_matches m ON m.id = ma.match_id
         WHERE ma.archetype_id = ar.id AND ma.is_opponent = 0
@@ -549,6 +550,10 @@ WHERE ar.retired_at IS NULL AND ar.merged_into_id IS NULL",
         ),
         ("colors", "The archetype's colour identity."),
         ("source", "downloaded, manual, fallback or commander."),
+        (
+            "super",
+            "The style: aggro, tempo, midrange, control, combo or ramp; empty when unclassified.",
+        ),
         ("matches_as_me", "Finished matches where you played it."),
         (
             "matches_against",
@@ -836,6 +841,15 @@ mod tests {
             )
             .as_deref(),
             Some("endstep,1,1,0,0")
+        );
+        assert_eq!(
+            text(
+                &conn,
+                "SELECT COALESCE(super, 'none') FROM v_archetypes WHERE name = 'Rogue'"
+            )
+            .as_deref(),
+            Some("none"),
+            "the style column is there, empty until the check writes one"
         );
         assert_eq!(
             text(

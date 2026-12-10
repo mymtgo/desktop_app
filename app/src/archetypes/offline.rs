@@ -39,14 +39,18 @@ impl From<OfflineHeld> for OfflineDownloadView {
     }
 }
 
+/// A uuid and the style the check gave it.
+pub type OfflineStyle = (String, Option<archetypes::Super>);
+
 /// Every active server archetype with its full definition, the ones the
 /// download holds (`archetypes::holdable_offline`): one list request, then
 /// the definitions check in chunks, paced. Signed with the device key only;
 /// any failure (a 401 too: no refresh offline) ends the download.
+/// With the style each check answer gave, by uuid.
 pub fn download_catalog(
     api: &ApiState,
     pacer: &mut Pacer,
-) -> Result<Vec<archetypes::Definition>, String> {
+) -> Result<(Vec<archetypes::Definition>, Vec<OfflineStyle>), String> {
     let failed = |error: ApiError| format!("Could not download the archetypes: {error}");
     pacer.before_request();
     let listed = api.send(&offline_catalog_request(), pacer.now_ms());
@@ -54,14 +58,16 @@ pub fn download_catalog(
     let catalog = parse_catalog(&listed.map_err(failed)?).map_err(failed)?;
     let uuids: Vec<String> = catalog.into_iter().map(|entry| entry.uuid).collect();
     let mut definitions = Vec::new();
+    let mut styles = Vec::new();
     for request in offline_definitions_check_request(&uuids) {
         pacer.before_request();
         let answer = api.send(&request, pacer.now_ms());
         pacer.after_request();
         let check = parse_definitions_check(&answer.map_err(failed)?).map_err(failed)?;
         definitions.extend(check.changed);
+        styles.extend(check.supers);
     }
-    Ok(archetypes::holdable_offline(definitions))
+    Ok((archetypes::holdable_offline(definitions), styles))
 }
 
 /// The download's answer when offline mode was turned off while it ran.
@@ -76,6 +82,7 @@ pub fn hold_in_slices(
     api: &ApiState,
     writer: &mut dyn Writer,
     definitions: Vec<archetypes::Definition>,
+    styles: Vec<OfflineStyle>,
     now_ms: i64,
 ) -> Result<OfflineHeld, String> {
     let mut total = OfflineHeld::default();
@@ -84,8 +91,15 @@ pub fn hold_in_slices(
         if !api.offline_mode().0 {
             return Err(WENT_ONLINE.to_string());
         }
+        // Each slice gets the styles of its own uuids.
+        let slice_styles: Vec<OfflineStyle> = styles
+            .iter()
+            .filter(|(uuid, _)| slice.iter().any(|definition| definition.uuid == *uuid))
+            .cloned()
+            .collect();
         let outcome = writer.edit(ArchetypeEdit::HoldOffline {
             definitions: slice.to_vec(),
+            styles: slice_styles,
             now_ms,
         })?;
         let ArchetypeEditOutcome::OfflineHeld(held) = outcome else {
@@ -109,8 +123,8 @@ pub fn download_offline(
     if !api.offline_mode().0 {
         return Err(ONLY_OFFLINE.to_string());
     }
-    let definitions = download_catalog(api, pacer)?;
-    hold_in_slices(api, writer, definitions, now_ms)
+    let (definitions, styles) = download_catalog(api, pacer)?;
+    hold_in_slices(api, writer, definitions, styles, now_ms)
 }
 
 /// Rows still held offline while the app is online (a flip-back skipped
@@ -240,12 +254,77 @@ mod tests {
         }
     }
 
+    /// Records the styles each `HoldOffline` slice was given.
+    #[derive(Default)]
+    struct StyleRecording(Vec<Vec<(String, Option<archetypes::Super>)>>);
+
+    impl Writer for StyleRecording {
+        fn edit(&mut self, edit: ArchetypeEdit) -> Result<ArchetypeEditOutcome, String> {
+            let ArchetypeEdit::HoldOffline { styles, .. } = edit else {
+                return Err("unexpected edit".to_string());
+            };
+            self.0.push(styles);
+            Ok(ArchetypeEditOutcome::OfflineHeld(OfflineHeld::default()))
+        }
+    }
+
+    #[test]
+    fn download_catalog_collects_the_check_supers() {
+        let stub = Stub::start(|request| {
+            if request.target.starts_with("/api/archetypes?") {
+                Reply::json(200, r#"[{"uuid":"q-new","name":"Qnew Storm"}]"#)
+            } else {
+                Reply::json(
+                    200,
+                    &format!(
+                        r#"{{"changed":[{DEFINITION}],"moved":[],"retired":[],
+                            "supers":{{"q-new":"ramp"}}}}"#
+                    ),
+                )
+            }
+        });
+        let api = device_api(&stub.base_url, true);
+        let (mut pacer, _) = pacer();
+        let (definitions, styles) = download_catalog(&api.state, &mut pacer).expect("downloaded");
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(
+            styles,
+            [("q-new".to_string(), Some(archetypes::Super::Ramp))]
+        );
+    }
+
+    #[test]
+    fn hold_in_slices_gives_each_slice_the_styles_of_its_own_uuids() {
+        let count = DEFINITIONS_PER_EDIT + 2;
+        let definitions: Vec<archetypes::Definition> = (0..count)
+            .map(|n| archetypes::Definition {
+                uuid: format!("q-{n}"),
+                ..archetypes::Definition::default()
+            })
+            .collect();
+        let styles: Vec<(String, Option<archetypes::Super>)> = vec![
+            ("q-0".to_string(), Some(archetypes::Super::Aggro)),
+            (format!("q-{}", count - 1), Some(archetypes::Super::Ramp)),
+            ("q-elsewhere".to_string(), Some(archetypes::Super::Combo)),
+        ];
+        let api = device_api("http://127.0.0.1:1", true);
+        let mut writer = StyleRecording::default();
+        hold_in_slices(&api.state, &mut writer, definitions, styles, 7).expect("held");
+        assert_eq!(
+            writer.0,
+            [
+                vec![("q-0".to_string(), Some(archetypes::Super::Aggro))],
+                vec![(format!("q-{}", count - 1), Some(archetypes::Super::Ramp))],
+            ]
+        );
+    }
+
     #[test]
     fn download_catalog_reads_the_list_then_full_definitions() {
         let stub = catalog_stub();
         let api = device_api(&stub.base_url, true);
         let (mut pacer, _) = pacer();
-        let definitions = download_catalog(&api.state, &mut pacer).expect("downloaded");
+        let (definitions, _) = download_catalog(&api.state, &mut pacer).expect("downloaded");
         let uuids: Vec<&str> = definitions.iter().map(|d| d.uuid.as_str()).collect();
         assert_eq!(uuids, ["q-new"], "the fallback definition is not held");
         let seen = stub.requests();
@@ -334,7 +413,7 @@ mod tests {
             .collect();
         let mut writer = GoesOnline(&api.state, 0);
         assert_eq!(
-            hold_in_slices(&api.state, &mut writer, definitions, 7),
+            hold_in_slices(&api.state, &mut writer, definitions, Vec::new(), 7),
             Err(WENT_ONLINE.to_string())
         );
         assert_eq!(writer.1, 1, "the second slice is never written");
@@ -389,7 +468,8 @@ mod tests {
             .collect();
         let api = device_api("http://127.0.0.1:1", true);
         let mut writer = Recording::default();
-        let held = hold_in_slices(&api.state, &mut writer, definitions, 7).expect("held");
+        let held =
+            hold_in_slices(&api.state, &mut writer, definitions, Vec::new(), 7).expect("held");
         assert_eq!(writer.0, [DEFINITIONS_PER_EDIT, 3]);
         assert_eq!(
             held,

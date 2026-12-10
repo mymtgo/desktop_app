@@ -49,6 +49,19 @@ impl Writer for ConnWriter {
     }
 }
 
+/// Writes through `ConnWriter` and keeps every edit it was given, in order.
+struct Ordered {
+    inner: ConnWriter,
+    edits: Arc<Mutex<Vec<ArchetypeEdit>>>,
+}
+
+impl Writer for Ordered {
+    fn edit(&mut self, edit: ArchetypeEdit) -> Result<ArchetypeEditOutcome, String> {
+        self.edits.lock().expect("edits").push(edit.clone());
+        self.inner.edit(edit)
+    }
+}
+
 /// The API as a test wants it, recording what was asked.
 #[derive(Default)]
 struct FakeLookups {
@@ -64,6 +77,8 @@ struct FakeLookups {
     /// A definition not in `definitions` fails instead of being gone.
     definitions_fail: bool,
     definitions: HashMap<String, Definition>,
+    /// The style the check gave each uuid a download asks for.
+    definition_styles: HashMap<String, archetypes::Super>,
     estimates: Vec<(String, Vec<(u32, u32)>)>,
     /// The same asks as the typed cards the API would be sent.
     asked: Vec<Vec<EstimateCard>>,
@@ -103,7 +118,10 @@ impl Lookups for FakeLookups {
     fn definition(&mut self, uuid: &str) -> DefinitionReply {
         self.definitions_asked.push(uuid.to_string());
         match self.definitions.get(uuid) {
-            Some(definition) => DefinitionReply::Found(Box::new(definition.clone())),
+            Some(definition) => DefinitionReply::Found {
+                definition: Box::new(definition.clone()),
+                style: self.definition_styles.get(uuid).copied(),
+            },
             None if self.definitions_fail => DefinitionReply::Failed,
             None => DefinitionReply::Gone,
         }
@@ -515,6 +533,7 @@ impl Db {
             .edit(ArchetypeEdit::EnsureDownloaded {
                 definition: Box::new(definition),
                 format: "modern".to_string(),
+                style: None,
                 now_ms: 1,
             })
             .expect("downloaded");
@@ -1626,6 +1645,7 @@ fn a_manual_seat_survives_detection_redetection_and_a_definition_change() {
             changed: vec![changed],
             moved: vec![("q-chosen".to_string(), "q-renamed".to_string())],
             retired: Vec::new(),
+            ..archetypes::DefinitionsCheck::default()
         }),
         ..FakeLookups::default()
     };
@@ -1985,22 +2005,7 @@ fn detection_waits_for_the_game_sync() {
 fn an_unheld_api_uuid_is_downloaded_before_it_is_written() {
     let db = Db::new("detect-unheld");
     opponent_plays_four(&db, 1);
-    let order = Arc::new(Mutex::new(Vec::new()));
-    struct Ordered {
-        inner: ConnWriter,
-        order: Arc<Mutex<Vec<String>>>,
-    }
-    impl Writer for Ordered {
-        fn edit(&mut self, edit: ArchetypeEdit) -> Result<ArchetypeEditOutcome, String> {
-            let name = match &edit {
-                ArchetypeEdit::EnsureDownloaded { .. } => "download",
-                ArchetypeEdit::SetDetections { .. } => "detections",
-                _ => "other",
-            };
-            self.order.lock().expect("order").push(name.to_string());
-            self.inner.edit(edit)
-        }
-    }
+    let edits = Arc::new(Mutex::new(Vec::new()));
     let definition = archetypes::parse_definition(DEFINITION).expect("definition");
     let mut lookups = FakeLookups {
         answer: estimate("q-new", 0.5),
@@ -2010,7 +2015,7 @@ fn an_unheld_api_uuid_is_downloaded_before_it_is_written() {
     let path = db._dir.join("mymtgo.sqlite");
     let mut writer = Ordered {
         inner: ConnWriter(store::open_writer(&path).expect("writer")),
-        order: Arc::clone(&order),
+        edits: Arc::clone(&edits),
     };
     let written = Detector {
         reader: &db.reader,
@@ -2023,12 +2028,15 @@ fn an_unheld_api_uuid_is_downloaded_before_it_is_written() {
     .detect_matches(&[1], &|| false)
     .expect("detect");
     assert_eq!(written, 1);
-    let order: Vec<String> = order
+    let order: Vec<&str> = edits
         .lock()
-        .expect("order")
+        .expect("edits")
         .iter()
-        .filter(|name| *name != "other")
-        .cloned()
+        .filter_map(|edit| match edit {
+            ArchetypeEdit::EnsureDownloaded { .. } => Some("download"),
+            ArchetypeEdit::SetDetections { .. } => Some("detections"),
+            _ => None,
+        })
         .collect();
     assert_eq!(order, ["download", "detections"]);
     let created = db.number("SELECT id FROM archetypes WHERE uuid = 'q-new'");
@@ -2037,6 +2045,135 @@ fn an_unheld_api_uuid_is_downloaded_before_it_is_written() {
         db.number(&format!(
             "SELECT COUNT(*) FROM archetype_cards WHERE archetype_id = {created} AND list = 1"
         )),
+        1
+    );
+}
+
+/// The first download carries the style the check gave: the edit holds it
+/// and the row stores it.
+#[test]
+fn a_first_download_writes_the_style_from_the_check() {
+    let db = Db::new("detect-download-style");
+    opponent_plays_four(&db, 1);
+    let edits = Arc::new(Mutex::new(Vec::new()));
+    let definition = archetypes::parse_definition(DEFINITION).expect("definition");
+    let mut lookups = FakeLookups {
+        answer: estimate("q-new", 0.5),
+        definitions: HashMap::from([("q-new".to_string(), definition)]),
+        definition_styles: HashMap::from([("q-new".to_string(), archetypes::Super::Ramp)]),
+        ..FakeLookups::default()
+    };
+    let path = db._dir.join("mymtgo.sqlite");
+    let mut writer = Ordered {
+        inner: ConnWriter(store::open_writer(&path).expect("writer")),
+        edits: Arc::clone(&edits),
+    };
+    Detector {
+        reader: &db.reader,
+        lookups: &mut lookups,
+        writer: &mut writer,
+        now_ms: &|| NOW,
+        failed: &mut FailedEstimates::default(),
+        logs_only: false,
+    }
+    .detect_matches(&[1], &|| false)
+    .expect("detect");
+    let styles: Vec<Option<archetypes::Super>> = edits
+        .lock()
+        .expect("edits")
+        .iter()
+        .filter_map(|edit| match edit {
+            ArchetypeEdit::EnsureDownloaded { style, .. } => Some(*style),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(styles, [Some(archetypes::Super::Ramp)]);
+    assert_eq!(
+        db.number("SELECT super = 'ramp' FROM archetypes WHERE uuid = 'q-new'"),
+        1
+    );
+}
+
+/// The `/decklist` backfill (an API without the check) passes the style
+/// its reply carries to the download, like the detection download.
+#[test]
+fn the_decklist_backfill_writes_the_replys_style() {
+    let mut db = Db::new("detect-backfill-style");
+    db.sql(
+        "INSERT INTO archetypes (uuid, name, format, source, created_at, updated_at)
+         VALUES ('q-new', 'q-new', 'modern', 'downloaded', 1, 1)",
+    );
+    let definition = archetypes::parse_definition(DEFINITION).expect("definition");
+    let mut lookups = FakeLookups {
+        check_missing: true,
+        definitions: HashMap::from([("q-new".to_string(), definition)]),
+        definition_styles: HashMap::from([("q-new".to_string(), archetypes::Super::Tempo)]),
+        ..FakeLookups::default()
+    };
+    let mut detector = db.detector(&mut lookups);
+    assert_eq!(
+        detector.check_definitions(&|| false).expect("check"),
+        CheckRun::NotDeployed
+    );
+    assert_eq!(
+        db.number("SELECT super = 'tempo' FROM archetypes WHERE uuid = 'q-new'"),
+        1
+    );
+}
+
+/// A relabel (same version, a new super) sends the super alone: no
+/// definition replaced, nothing to re-detect, the style stored.
+#[test]
+fn a_check_with_only_a_relabel_sends_its_super_and_redetects_nothing() {
+    let db = Db::new("detect-check-relabel");
+    let held = db.archetype("q-held", "modern", "downloaded");
+    db.sql("UPDATE archetypes SET definition_version = 'q-v1' WHERE uuid = 'q-held'");
+    opponent_plays_four(&db, 1);
+    db.seat(1, true, held, false);
+    db.sql("UPDATE matches SET archetypes_detected_at = 5");
+    let answer = archetypes::DefinitionsCheck {
+        supers: vec![("q-held".to_string(), Some(archetypes::Super::Tempo))],
+        ..archetypes::DefinitionsCheck::default()
+    };
+    let mut lookups = FakeLookups {
+        check_answer: Some(answer),
+        ..FakeLookups::default()
+    };
+    let edits = Arc::new(Mutex::new(Vec::new()));
+    let path = db._dir.join("mymtgo.sqlite");
+    let mut writer = Ordered {
+        inner: ConnWriter(store::open_writer(&path).expect("writer")),
+        edits: Arc::clone(&edits),
+    };
+    Detector {
+        reader: &db.reader,
+        lookups: &mut lookups,
+        writer: &mut writer,
+        now_ms: &|| NOW,
+        failed: &mut FailedEstimates::default(),
+        logs_only: false,
+    }
+    .check_definitions(&|| false)
+    .expect("check");
+    let plans: Vec<archetypes::ChangePlan> = edits
+        .lock()
+        .expect("edits")
+        .iter()
+        .filter_map(|edit| match edit {
+            ArchetypeEdit::ApplyDefinitions { plan, .. } => Some(plan.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plans.len(), 1);
+    assert_eq!(
+        plans[0].supers,
+        [("q-held".to_string(), Some(archetypes::Super::Tempo))]
+    );
+    assert!(plans[0].replace.is_empty());
+    assert!(plans[0].redetect.is_empty());
+    assert_eq!(db.marker(1), Some(5), "not queued for detection again");
+    assert_eq!(
+        db.number("SELECT super = 'tempo' FROM archetypes WHERE uuid = 'q-held'"),
         1
     );
 }

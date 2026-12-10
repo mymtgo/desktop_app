@@ -7,7 +7,7 @@
 //! retired. `GET /api/archetypes` is read again, but only for the picker,
 //! one format at a time, and nothing of it is stored until picked (#489).
 
-use archetypes::Definition;
+use archetypes::{Definition, Super};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -402,7 +402,8 @@ pub use archetypes::DefinitionsCheck;
 /// "not deployed", see `is_not_deployed`); an answer that is not an object
 /// of lists is `Malformed`. Entries that cannot be used (a definition
 /// without a uuid or of the wrong shape, a move without both uuids, a
-/// retired uuid that is no text) are dropped and the rest still applies:
+/// retired uuid that is no text, a super that is not one of the six keys nor
+/// null, or has an empty uuid) are dropped and the rest still applies:
 /// an archetype left out is simply asked about again at the next check.
 pub fn parse_definitions_check(response: &ApiResponse) -> Result<DefinitionsCheck, ApiError> {
     parse_definitions_check_counted(response).map(|(check, _)| check)
@@ -444,11 +445,30 @@ pub fn parse_definitions_check_counted(
             _ => dropped += 1,
         }
     }
+    // `supers` is an object of uuid to style key. Anything else (absent, a
+    // PHP empty array, null) is ignored: an old answer has none. Only `null`
+    // clears a style: a key this app does not know (a style added on the
+    // API later) is dropped, so it never wipes the stored one.
+    if let Some(Value::Object(supers)) = body.get("supers") {
+        for (uuid, value) in supers {
+            let style = match value {
+                Value::Null => Some(None),
+                Value::String(key) => Super::parse(key).map(Some),
+                _ => None,
+            };
+            match style {
+                Some(style) if !uuid.is_empty() => check.supers.push((uuid.clone(), style)),
+                _ => dropped += 1,
+            }
+        }
+        check.supers.sort_by(|a, b| a.0.cmp(&b.0));
+    }
     Ok((check, dropped))
 }
 
 /// The answers of every chunk joined in order, each definition (by uuid),
-/// move (by its old uuid) and retirement once, the first kept (#300 F12).
+/// move (by its old uuid), retirement and super (by uuid) once, the first
+/// kept (#300 F12); the supers come out sorted by uuid.
 pub fn join_definitions_checks(checks: Vec<DefinitionsCheck>) -> DefinitionsCheck {
     let mut joined = DefinitionsCheck::default();
     for check in checks {
@@ -471,7 +491,13 @@ pub fn join_definitions_checks(checks: Vec<DefinitionsCheck>) -> DefinitionsChec
                 joined.retired.push(uuid);
             }
         }
+        for entry in check.supers {
+            if !joined.supers.iter().any(|held| held.0 == entry.0) {
+                joined.supers.push(entry);
+            }
+        }
     }
+    joined.supers.sort_by(|a, b| a.0.cmp(&b.0));
     joined
 }
 
@@ -1080,6 +1106,7 @@ mod tests {
             changed: vec![definition("q-target", "Qfirst")],
             moved: vec![("q-a".to_string(), "q-target".to_string())],
             retired: vec!["q-gone".to_string()],
+            supers: vec![("q-b".to_string(), Some(Super::Combo))],
         };
         let second = DefinitionsCheck {
             changed: vec![
@@ -1091,6 +1118,10 @@ mod tests {
                 ("q-b".to_string(), "q-target".to_string()),
             ],
             retired: vec!["q-gone".to_string()],
+            supers: vec![
+                ("q-a".to_string(), None),
+                ("q-b".to_string(), Some(Super::Aggro)),
+            ],
         };
         let joined = join_definitions_checks(vec![first, second]);
         let names: Vec<&str> = joined.changed.iter().map(|d| d.name.as_str()).collect();
@@ -1103,6 +1134,96 @@ mod tests {
             ]
         );
         assert_eq!(joined.retired, ["q-gone"]);
+        // First per uuid wins, sorted by uuid.
+        assert_eq!(
+            joined.supers,
+            [
+                ("q-a".to_string(), None),
+                ("q-b".to_string(), Some(Super::Combo))
+            ]
+        );
+    }
+
+    #[test]
+    fn join_keeps_supers_once_per_uuid_sorted() {
+        let first = DefinitionsCheck {
+            supers: vec![("q-z".to_string(), Some(Super::Ramp))],
+            ..DefinitionsCheck::default()
+        };
+        let second = DefinitionsCheck {
+            supers: vec![
+                ("q-z".to_string(), None),
+                ("q-a".to_string(), Some(Super::Tempo)),
+            ],
+            ..DefinitionsCheck::default()
+        };
+        let joined = join_definitions_checks(vec![first, second]);
+        assert_eq!(
+            joined.supers,
+            [
+                ("q-a".to_string(), Some(Super::Tempo)),
+                ("q-z".to_string(), Some(Super::Ramp))
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_definitions_check_reads_supers() {
+        let body = r#"{"changed":[],"supers":{"b":"control","a":null}}"#;
+        let (check, dropped) =
+            parse_definitions_check_counted(&response(200, body)).expect("parses");
+        assert_eq!(
+            check.supers,
+            [
+                ("a".to_string(), None),
+                ("b".to_string(), Some(Super::Control))
+            ]
+        );
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn an_unknown_super_is_dropped_so_it_never_clears_a_style() {
+        // A style a newer API knows and this app does not: dropped and
+        // counted, so the stored style stays. Only `null` clears.
+        let body = r#"{"supers":{"a":"tribal","b":null}}"#;
+        let (check, dropped) =
+            parse_definitions_check_counted(&response(200, body)).expect("parses");
+        assert_eq!(check.supers, [("b".to_string(), None)]);
+        assert_eq!(dropped, 1);
+    }
+
+    #[test]
+    fn a_bad_super_entry_is_dropped_and_counted() {
+        let body = r#"{"supers":{"c":5,"d":[1],"e":{"x":1},"f":"ramp","":"aggro"}}"#;
+        let (check, dropped) =
+            parse_definitions_check_counted(&response(200, body)).expect("parses");
+        assert_eq!(check.supers, [("f".to_string(), Some(Super::Ramp))]);
+        assert_eq!(dropped, 4);
+    }
+
+    #[test]
+    fn an_answer_without_supers_still_parses() {
+        let body = r#"{"changed":[],"moved":[],"retired":["q-x"]}"#;
+        let (check, dropped) =
+            parse_definitions_check_counted(&response(200, body)).expect("parses");
+        assert!(check.supers.is_empty());
+        assert_eq!(check.retired, ["q-x"]);
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn supers_that_is_not_an_object_is_ignored() {
+        for body in [
+            r#"{"supers":[]}"#,
+            r#"{"supers":null}"#,
+            r#"{"supers":"x"}"#,
+        ] {
+            let (check, dropped) =
+                parse_definitions_check_counted(&response(200, body)).expect("parses");
+            assert!(check.supers.is_empty(), "{body}");
+            assert_eq!(dropped, 0, "{body}");
+        }
     }
 
     #[test]

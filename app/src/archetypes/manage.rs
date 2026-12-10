@@ -94,6 +94,11 @@ pub struct ManageRowView {
     pub merged_into: Option<ArchetypeChoiceView>,
     pub variants: u32,
     pub matches_faced: u32,
+    /// The style key (`ramp`), `None` when unclassified.
+    pub style: Option<String>,
+    pub style_label: Option<String>,
+    /// A custom row of the player's own without a style: it needs one.
+    pub needs_style: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
@@ -182,6 +187,9 @@ pub struct ArchetypeFormInput {
     #[specta(type = Option<specta_typescript::Number>)]
     pub source_match_id: Option<i64>,
     pub incomplete: bool,
+    /// A style key (`ramp`). Required on a create and on a custom
+    /// archetype's edit; a commander archetype's name-only edit sends none.
+    pub style: Option<String>,
 }
 
 /// After a create: the new archetype, which the form opens (0.x went to
@@ -212,6 +220,9 @@ pub struct ArchetypeFormView {
     pub color_identity: Option<String>,
     pub source: ArchetypeSourceView,
     pub incomplete: bool,
+    /// The style key (`ramp`), `None` while unset: the edit form opens
+    /// with its Style field empty.
+    pub style: Option<String>,
     pub merged_into: Option<ArchetypeChoiceView>,
     pub variants: Vec<VariantView>,
 }
@@ -432,8 +443,13 @@ pub fn create_prefill(
 }
 
 /// The form's validation, Laravel's messages. `cards_required` for a create
-/// (`required|array|min:1`).
-pub fn check_form(form: &ArchetypeFormInput, cards_required: bool) -> Result<(), String> {
+/// (`required|array|min:1`); `style_required` for everything but a
+/// commander archetype's name-only edit.
+pub fn check_form(
+    form: &ArchetypeFormInput,
+    cards_required: bool,
+    style_required: bool,
+) -> Result<(), String> {
     let name = form.name.trim();
     if name.is_empty() {
         return Err("The name field is required.".to_string());
@@ -443,6 +459,15 @@ pub fn check_form(form: &ArchetypeFormInput, cards_required: bool) -> Result<(),
     }
     if form.format.trim().is_empty() {
         return Err("The format field is required.".to_string());
+    }
+    if style_required {
+        match form.style.as_deref().map(str::trim) {
+            None | Some("") => return Err("The style field is required.".to_string()),
+            Some(key) if archetypes::Super::parse(key).is_none() => {
+                return Err("The selected style is invalid.".to_string());
+            }
+            Some(_) => {}
+        }
     }
     if cards_required && form.cards.is_empty() {
         return Err("The cards field is required.".to_string());
@@ -628,6 +653,11 @@ pub fn manage_view(page: &store::archetypes::ManagePage) -> ManageView {
             merged_into: row.merged_into.as_ref().map(choice),
             variants: row.variants,
             matches_faced: row.matches_faced,
+            style: row.style.map(|style| style.key().to_string()),
+            style_label: row.style.map(|style| style.label().to_string()),
+            needs_style: row.archetype.source == archetypes::Source::Manual
+                && row.style.is_none()
+                && !row.offline_held,
         });
     }
     let formats = page
@@ -697,6 +727,7 @@ pub fn form_view(conn: &Connection, id: i64) -> Result<Option<ArchetypeFormView>
         color_identity: row.color_identity,
         source: row.source.into(),
         incomplete: row.incomplete,
+        style: row.style.map(|style| style.key().to_string()),
         merged_into: row.merged_into.as_ref().map(choice),
         variants,
     }))
@@ -911,7 +942,13 @@ pub async fn create_archetype(
 ) -> Result<CreatedArchetypeView, CommandError> {
     let _timer = Timer::start("create_archetype");
     off_async_workers(move || {
-        check_form(&form, true).map_err(CommandError::Refused)?;
+        check_form(&form, true, true).map_err(CommandError::Refused)?;
+        // `check_form` passed, so the style is one of the six.
+        let style = form
+            .style
+            .as_deref()
+            .and_then(|key| archetypes::Super::parse(key.trim()))
+            .ok_or_else(|| CommandError::Refused("The style field is required.".to_string()))?;
         let device_id = app.state::<ApiState>().session().device_id.clone();
         let mut random = [0u8; 16];
         random.copy_from_slice(&crate::api::random::random_bytes(16));
@@ -928,6 +965,7 @@ pub async fn create_archetype(
                 incomplete: form.incomplete,
                 source_match_id: form.source_match_id,
                 cards: manual_cards(&form.cards),
+                style,
                 now_ms: now_ms(),
             })),
         )?;
@@ -950,9 +988,23 @@ pub async fn update_archetype(
     form: ArchetypeFormInput,
 ) -> Result<(), CommandError> {
     off_async_workers(move || {
-        check_form(&form, false).map_err(CommandError::Refused)?;
         let startup = app.state::<Startup>();
         let state = ready(&startup)?;
+        // Only a custom archetype is asked for a style: a commander's
+        // name-only edit never is, and the store refuses other sources with
+        // their own message.
+        let conn = store::open_reader(&state.db_path).map_err(storage)?;
+        let style_required = store::archetypes::archetype(&conn, i64::from(id))
+            .map_err(storage)?
+            .is_none_or(|row| row.source == archetypes::Source::Manual);
+        check_form(&form, false, style_required).map_err(CommandError::Refused)?;
+        let style = if style_required {
+            form.style
+                .as_deref()
+                .and_then(|key| archetypes::Super::parse(key.trim()))
+        } else {
+            None
+        };
         let variant = if form.cards.is_empty() {
             None
         } else {
@@ -966,6 +1018,7 @@ pub async fn update_archetype(
                 format: form.format.clone(),
                 color_identity: form.color_identity.clone(),
                 variant,
+                style,
                 now_ms: now_ms(),
             },
         )
@@ -1570,39 +1623,162 @@ mod tests {
                 .collect(),
             source_match_id: None,
             incomplete: false,
+            style: Some("aggro".to_string()),
         }
     }
 
     #[test]
     fn the_form_needs_a_name_a_format_and_cards() {
-        assert_eq!(check_form(&form("Qburn", "modern", 1), true), Ok(()));
+        assert_eq!(check_form(&form("Qburn", "modern", 1), true, true), Ok(()));
         assert_eq!(
-            check_form(&form("  ", "modern", 1), true),
+            check_form(&form("  ", "modern", 1), true, true),
             Err("The name field is required.".to_string())
         );
         assert_eq!(
-            check_form(&form(&"Q".repeat(256), "modern", 1), true),
+            check_form(&form(&"Q".repeat(256), "modern", 1), true, true),
             Err("The name field must not be greater than 255 characters.".to_string())
         );
         assert_eq!(
-            check_form(&form(&"Q".repeat(255), "modern", 1), true),
+            check_form(&form(&"Q".repeat(255), "modern", 1), true, true),
             Ok(())
         );
         assert_eq!(
-            check_form(&form("Qburn", "", 1), true),
+            check_form(&form("Qburn", "", 1), true, true),
             Err("The format field is required.".to_string())
         );
         assert_eq!(
-            check_form(&form("Qburn", "modern", 0), true),
+            check_form(&form("Qburn", "modern", 0), true, true),
             Err("The cards field is required.".to_string())
         );
         // An edit may come without cards.
-        assert_eq!(check_form(&form("Qburn", "modern", 0), false), Ok(()));
+        assert_eq!(check_form(&form("Qburn", "modern", 0), false, true), Ok(()));
         let mut zero = form("Qburn", "modern", 1);
         zero.cards[0].quantity = 0;
         assert_eq!(
-            check_form(&zero, true),
+            check_form(&zero, true, true),
             Err("The cards.0.quantity field must be at least 1.".to_string())
+        );
+    }
+
+    #[test]
+    fn the_form_needs_a_style() {
+        let mut missing = form("Qburn", "modern", 1);
+        missing.style = None;
+        let required = Err("The style field is required.".to_string());
+        // On create and on update.
+        assert_eq!(check_form(&missing, true, true), required);
+        assert_eq!(check_form(&missing, false, true), required);
+        missing.style = Some("  ".to_string());
+        assert_eq!(check_form(&missing, false, true), required);
+        // The style comes after the format and before the cards.
+        let mut no_format = form("Qburn", "", 0);
+        no_format.style = None;
+        assert_eq!(
+            check_form(&no_format, true, true),
+            Err("The format field is required.".to_string())
+        );
+        let mut no_cards = form("Qburn", "modern", 0);
+        no_cards.style = None;
+        assert_eq!(check_form(&no_cards, true, true), required);
+        // A commander row's name-only form is never asked.
+        assert_eq!(check_form(&missing, false, false), Ok(()));
+    }
+
+    #[test]
+    fn the_form_refuses_an_unknown_style() {
+        let mut odd = form("Qburn", "modern", 1);
+        odd.style = Some("tribal".to_string());
+        let invalid = Err("The selected style is invalid.".to_string());
+        assert_eq!(check_form(&odd, true, true), invalid);
+        assert_eq!(check_form(&odd, false, true), invalid);
+        assert_eq!(check_form(&odd, false, false), Ok(()));
+        for style in archetypes::Super::ALL {
+            odd.style = Some(style.key().to_string());
+            assert_eq!(check_form(&odd, true, true), Ok(()));
+        }
+    }
+
+    #[test]
+    fn the_six_styles_keep_their_order_and_labels() {
+        let pairs: Vec<(&str, &str)> = archetypes::Super::ALL
+            .iter()
+            .map(|style| (style.key(), style.label()))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("aggro", "Aggro"),
+                ("tempo", "Tempo"),
+                ("midrange", "Midrange"),
+                ("control", "Control"),
+                ("combo", "Combo"),
+                ("ramp", "Ramp"),
+            ],
+            "ui/src/lib/styles.ts mirrors this list"
+        );
+    }
+
+    fn manage_row(
+        source: archetypes::Source,
+        style: Option<archetypes::Super>,
+        offline_held: bool,
+    ) -> store::archetypes::ManageRow {
+        store::archetypes::ManageRow {
+            archetype: store::archetypes::ArchetypeOption {
+                id: 1,
+                uuid: "q-1".to_string(),
+                name: "Qrow".to_string(),
+                format: Some("modern".to_string()),
+                color_identity: None,
+                source,
+                offline_held,
+            },
+            retired: false,
+            incomplete: false,
+            offline_held,
+            merged_into: None,
+            variants: 1,
+            matches_faced: 0,
+            style,
+        }
+    }
+
+    #[test]
+    fn manage_rows_flag_custom_rows_without_a_style() {
+        use archetypes::Source;
+        let page = store::archetypes::ManagePage {
+            rows: vec![
+                manage_row(Source::Manual, None, false),
+                manage_row(Source::Manual, Some(archetypes::Super::Combo), false),
+                manage_row(Source::Downloaded, None, false),
+                manage_row(Source::Manual, None, true),
+                manage_row(Source::Commander, None, false),
+            ],
+            total: 5,
+            page: 1,
+            per_page: 25,
+            formats: Vec::new(),
+        };
+        let rows = manage_view(&page).rows;
+        let seen: Vec<(Option<&str>, Option<&str>, bool)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.style.as_deref(),
+                    row.style_label.as_deref(),
+                    row.needs_style,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (None, None, true),
+                (Some("combo"), Some("Combo"), false),
+                (None, None, false),
+                (None, None, false),
+                (None, None, false),
+            ]
         );
     }
 
@@ -1638,6 +1814,7 @@ mod tests {
                 incomplete: false,
                 source_match_id: None,
                 cards: to_cards(lists[0]),
+                style: archetypes::Super::Aggro,
                 now_ms: 1,
             })),
         )
@@ -1658,6 +1835,7 @@ mod tests {
                     format: "modern".to_string(),
                     color_identity: None,
                     variant: Some(to_cards(list)),
+                    style: Some(archetypes::Super::Aggro),
                     now_ms: 2,
                 },
             )

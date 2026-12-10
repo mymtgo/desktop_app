@@ -52,11 +52,19 @@ export function toggleColor(identity: string | null, key: string): string | null
 export const NAME_MAX = 255
 
 /** The form's first problem, in the server's words (`check_form`), else `null`. */
-export function formProblem(form: { name: string; format: string; cardCount: number; requireCards: boolean }): string | null {
+export function formProblem(form: {
+  name: string
+  format: string
+  style: string
+  styleRequired: boolean
+  cardCount: number
+  requireCards: boolean
+}): string | null {
   const name = form.name.trim()
   if (name === '') return 'The name field is required.'
   if ([...name].length > NAME_MAX) return 'The name field must not be greater than 255 characters.'
   if (form.format.trim() === '') return 'The format field is required.'
+  if (form.styleRequired && form.style.trim() === '') return 'The style field is required.'
   if (form.requireCards && form.cardCount === 0) return 'The cards field is required.'
   return null
 }
@@ -89,6 +97,12 @@ export function sourceBadge(source: ArchetypeSourceView, retired: boolean, offli
   if (source === 'fallback') return 'System'
   if (source === 'commander') return 'Commander'
   return null
+}
+
+/** The Manage list's style badge: the style's label, "No style" on a custom row without one, else none. */
+export function styleBadge(row: { style: string | null; styleLabel: string | null; needsStyle: boolean }): string | null {
+  if (row.needsStyle) return 'No style'
+  return row.style === null ? null : row.styleLabel
 }
 
 // ---- Routes ---------------------------------------------------------------

@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { LifeBuoy, LineChart, Sparkles, Wrench } from 'lucide-vue-next'
+import { LifeBuoy, LineChart, Palette, Sparkles, Wrench } from 'lucide-vue-next'
 
-// What's new in 1.5: MTGO limited sync (#919) and chart ranges (#920). It
+// What's new in 1.5: MTGO limited sync (#919), chart ranges (#920), deck
+// styles (#922) and turns in games won and lost on Game Stats (#923). It
 // ships on edge as 1.5.0-rc.N first. Grouped, one sentence a point.
 
 // Data, not markup: a long static list compiles to one static block, which
@@ -13,6 +14,16 @@ const groups = [
     points: [
       'Your MTGO drafts and sealed runs now sync to your other devices with their deck, matches and record, as Arena runs already do.',
       'Swiss and elimination drafts keep their tournament when they sync, so they show on the Limited page of every device.',
+    ],
+  },
+  {
+    name: 'Deck styles',
+    icon: Palette,
+    points: [
+      'Archetypes now have a style: aggro, tempo, midrange, control, combo or ramp.',
+      'The Metagame page shows your opponents by style, with each style\'s share of your matches and how it moved since the previous window.',
+      'The Matchups pages show your record against each style and can sort by style, and the dashboard has an "Against each style" card.',
+      'Your own archetypes need a style when you create or edit them.',
     ],
   },
   {
@@ -32,6 +43,7 @@ const groups = [
     icon: Wrench,
     points: [
       'The decks MTGO saves for each draft (named by date and event, ending in -D-01 and so on) count as limited, so they no longer show on the Decks page, the dashboard or Wrapped.',
+      'A deck\'s Game Stats page shows turns per game in the games you won and the games you lost.',
       'Draft runs that a 1.4 device pulled as leagues are pulled again as drafts once that device updates.',
     ],
   },
@@ -50,7 +62,7 @@ const groups = [
     <p class="release-eyebrow">MyMTGO 1.5</p>
     <h1 class="release-title">Limited sync</h1>
     <p class="release-lede">
-      Your MTGO drafts and sealed runs follow you to every device, and every chart lets you drag across a stretch to sum it up.
+      Your MTGO drafts and sealed runs follow you to every device, archetypes have a style, and every chart lets you drag across a stretch to sum it up.
     </p>
   </header>
 

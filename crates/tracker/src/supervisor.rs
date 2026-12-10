@@ -3642,6 +3642,7 @@ mod tests {
                 .edit(ArchetypeEdit::EnsureDownloaded {
                     definition: Box::new(definition),
                     format: "modern".to_string(),
+                    style: None,
                     now_ms: 6_000,
                 }),
             Ok(ArchetypeEditOutcome::Done {

@@ -26,6 +26,7 @@ pub mod names;
 pub mod offline;
 pub mod rules;
 pub mod score;
+pub mod supers;
 
 pub use changes::{
     ChangePlan, DefinitionsCheck, HeldDefinition, Redetect, plan_changes, plan_slices,
@@ -48,6 +49,9 @@ pub use names::{name_key, name_keys};
 pub use offline::holdable_offline;
 pub use rules::{fallback_match, rules_match, satisfies};
 pub use score::{Estimate, score};
+pub use supers::{
+    StyleRecord, StyleShare, Super, UNCLASSIFIED, style_label, style_records, style_shares,
+};
 
 /// One card seen for a seat: a game's deck list or an opponent's reveals,
 /// joined to the local `cards` row when there is one.

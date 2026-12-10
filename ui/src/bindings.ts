@@ -233,6 +233,7 @@ export const commands = {
 	/**  The deck Settings page's archetype picker (`null` clears). */
 	updateDeckArchetype: (id: number, archetypeId: number | null) => typedError<null, CommandError>(__TAURI_INVOKE("update_deck_archetype", { id, archetypeId })),
 	deckMatchups: (id: number, version: number | null, timeframe: string, bestOf: "bo1" | "bo3" | null) => typedError<MatchupView[], CommandError>(__TAURI_INVOKE("deck_matchups", { id, version, timeframe, bestOf })),
+	deckMatchupStyles: (id: number, version: number | null, timeframe: string, bestOf: "bo1" | "bo3" | null) => typedError<StyleRecordView[], CommandError>(__TAURI_INVOKE("deck_matchup_styles", { id, version, timeframe, bestOf })),
 	deckMatchupDetail: (id: number, archetypeId: number, version: number | null, timeframe: string, bestOf: "bo1" | "bo3" | null) => typedError<MatchupDetailView, CommandError>(__TAURI_INVOKE("deck_matchup_detail", { id, archetypeId, version, timeframe, bestOf })),
 	/**  `opponent`: an archetype uuid, or `null` for every opponent. */
 	deckGameStats: (id: number, timeframe: string, opponent: string | null) => typedError<GameStatsView, CommandError>(__TAURI_INVOKE("deck_game_stats", { id, timeframe, opponent })),
@@ -245,6 +246,7 @@ export const commands = {
 	/**  The decks of the listed matches, for the Matches page's Deck column. */
 	listedMatchDecks: (tokens: string[]) => typedError<RowDeckView[], CommandError>(__TAURI_INVOKE("listed_match_decks", { tokens })),
 	archetypeDeckMatchups: (archetypeId: number, format: string | null, timeframe: string) => typedError<MatchupView[], CommandError>(__TAURI_INVOKE("archetype_deck_matchups", { archetypeId, format, timeframe })),
+	archetypeDeckMatchupStyles: (archetypeId: number, format: string | null, timeframe: string) => typedError<StyleRecordView[], CommandError>(__TAURI_INVOKE("archetype_deck_matchup_styles", { archetypeId, format, timeframe })),
 	archetypeDeckTrends: (archetypeId: number, format: string | null, timeframe: string) => typedError<ArchetypeTrendsView, CommandError>(__TAURI_INVOKE("archetype_deck_trends", { archetypeId, format, timeframe })),
 	archetypeDeckCardStats: (archetypeId: number, format: string | null, filters: CardStatsQuery) => typedError<CardStatsPayload, CommandError>(__TAURI_INVOKE("archetype_deck_card_stats", { archetypeId, format, filters })),
 	/**
@@ -944,6 +946,11 @@ export const commands = {
 	colorIdentity: string | null,
 	source: ArchetypeSourceView,
 	incomplete: boolean,
+	/**
+	 *  The style key (`ramp`), `None` while unset: the edit form opens
+	 *  with its Style field empty.
+	 */
+	style: string | null,
 	mergedInto: ArchetypeChoiceView | null,
 	variants: VariantView[],
 } | null, CommandError>(__TAURI_INVOKE("archetype_form_data", { id })),
@@ -1381,6 +1388,11 @@ export type ArchetypeFormInput = {
 	cards: FormCardInput[],
 	sourceMatchId: number | null,
 	incomplete: boolean,
+	/**
+	 *  A style key (`ramp`). Required on a create and on a custom
+	 *  archetype's edit; a commander archetype's name-only edit sends none.
+	 */
+	style: string | null,
 };
 
 /**  What the edit page shows. */
@@ -1391,6 +1403,11 @@ export type ArchetypeFormView = {
 	colorIdentity: string | null,
 	source: ArchetypeSourceView,
 	incomplete: boolean,
+	/**
+	 *  The style key (`ramp`), `None` while unset: the edit form opens
+	 *  with its Style field empty.
+	 */
+	style: string | null,
 	mergedInto: ArchetypeChoiceView | null,
 	variants: VariantView[],
 };
@@ -3080,6 +3097,9 @@ export type GameStatsRowView = {
 	mulligans: number | null,
 	opponentMulligans: number | null,
 	turns: number | null,
+	/**  Turns per game over the games won, and over the games lost. */
+	turnsWon: number | null,
+	turnsLost: number | null,
 };
 
 /**  The Game Stats page (0.x `stats`). */
@@ -3376,6 +3396,11 @@ export type HomeDashboardView = {
 	results: ResultsView | null,
 	leagueResults: LeagueRunsView | null,
 	matchups: TopMatchupRowView[] | null,
+	/**
+	 *  Against each style: the window's matches by opponent style, where
+	 *  Top matchups shows; `None` with fewer than two styles.
+	 */
+	styles: StyleRecordView[] | null,
 	yourColours: ColourShareView[] | null,
 	recentMatches: HomeRecentMatchView[] | null,
 	/**
@@ -4490,6 +4515,11 @@ export type ManageRowView = {
 	mergedInto: ArchetypeChoiceView | null,
 	variants: number,
 	matchesFaced: number,
+	/**  The style key (`ramp`), `None` when unclassified. */
+	style: string | null,
+	styleLabel: string | null,
+	/**  A custom row of the player's own without a style: it needs one. */
+	needsStyle: boolean,
 };
 
 export type ManageView = {
@@ -5035,6 +5065,8 @@ export type MatchupView = {
 	otpWinRate: number,
 	/**  One decimal; `null` without turn counts. */
 	avgTurns: number | null,
+	/**  The archetype's style key; `null` is Unclassified. */
+	style: string | null,
 };
 
 /**  One Arena rank band tab: the matches of the month played at that rank. */
@@ -5079,6 +5111,11 @@ export type MetagamePage = {
 	tiles: MetagameTileView[],
 	/**  Matches without an opponent archetype (the footer line). */
 	withoutArchetype: number,
+	/**
+	 *  The player's opponents by deck style, in style order, Unclassified
+	 *  last; they sum to `total_matches`.
+	 */
+	styles: StyleShareView[],
 	globalState: GlobalState,
 	/**
 	 *  Arena: every month with a match of the format, and the current one,
@@ -5135,6 +5172,8 @@ export type MetagameTileView = {
 	 *  four from the archetype's stored list.
 	 */
 	cards: TileCardView[],
+	/**  The archetype's style key (`control`); `None` is Unclassified. */
+	style: string | null,
 };
 
 export type MostFacedCard = {
@@ -6678,6 +6717,32 @@ export type StreakView = {
 	current: string | null,
 	bestWin: number,
 	bestLoss: number,
+};
+
+/**  One deck style's record, for the deck Matchups page and the dashboard. */
+export type StyleRecordView = {
+	/**  The style key; `None` is Unclassified. */
+	key: string | null,
+	label: string,
+	matches: number,
+	wins: number,
+	losses: number,
+	draws: number,
+	winRate: number,
+	/**  `W - L` or `W - L - D`. */
+	record: string,
+};
+
+/**  One deck style's share of a window. */
+export type StyleShareView = {
+	/**  The style key; `None` is Unclassified. */
+	key: string | null,
+	label: string,
+	matches: number,
+	/**  Percent, one decimal. */
+	share: number | null,
+	/**  Points against the window before, one decimal. */
+	change: number | null,
 };
 
 export type SummaryOutcome = "win" | "loss" | "draw" | "unknown";

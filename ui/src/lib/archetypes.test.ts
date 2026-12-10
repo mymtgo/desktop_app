@@ -8,6 +8,7 @@ import {
   colorLetters,
   createArchetypeRoute,
   formProblem,
+  styleBadge,
   groupListCards,
   manageFromUrl,
   manageUrlQuery,
@@ -31,7 +32,7 @@ describe('the archetype form (0.x ArchetypeForm)', () => {
   })
 
   it('validates the name, format and cards as the server does', () => {
-    const ok = { name: 'Qburn', format: 'modern', cardCount: 1, requireCards: true }
+    const ok = { name: 'Qburn', format: 'modern', style: 'aggro', styleRequired: true, cardCount: 1, requireCards: true }
     expect(formProblem(ok)).toBeNull()
     expect(formProblem({ ...ok, name: '  ' })).toBe('The name field is required.')
     expect(formProblem({ ...ok, name: 'Q'.repeat(256) })).toBe(
@@ -39,6 +40,9 @@ describe('the archetype form (0.x ArchetypeForm)', () => {
     )
     expect(formProblem({ ...ok, name: 'Q'.repeat(255) })).toBeNull()
     expect(formProblem({ ...ok, format: '' })).toBe('The format field is required.')
+    expect(formProblem({ ...ok, style: '' })).toBe('The style field is required.')
+    expect(formProblem({ ...ok, style: '', styleRequired: false })).toBeNull()
+    expect(formProblem({ ...ok, style: '', cardCount: 0 })).toBe('The style field is required.')
     expect(formProblem({ ...ok, cardCount: 0 })).toBe('The cards field is required.')
     expect(formProblem({ ...ok, cardCount: 0, requireCards: false })).toBeNull()
   })
@@ -201,5 +205,13 @@ describe('the merged notice (0.x ShowMergedArchetypeTest)', () => {
       name: 'Qparent',
       after: '. Future detections will be attributed to it.',
     })
+  })
+})
+
+describe('the Manage list style badge', () => {
+  it('names the style, or flags a custom row without one', () => {
+    expect(styleBadge({ style: 'combo', styleLabel: 'Combo', needsStyle: false })).toBe('Combo')
+    expect(styleBadge({ style: null, styleLabel: null, needsStyle: true })).toBe('No style')
+    expect(styleBadge({ style: null, styleLabel: null, needsStyle: false })).toBeNull()
   })
 })

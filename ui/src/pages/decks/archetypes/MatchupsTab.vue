@@ -2,16 +2,18 @@
 import { ref } from 'vue'
 import DeckIndexLayout from '@/components/decks/DeckIndexLayout.vue'
 import MatchupSpread from '@/components/decks/MatchupSpread.vue'
+import StyleRecord from '@/components/decks/StyleRecord.vue'
 import TimeframeFilter from '@/components/decks/TimeframeFilter.vue'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useArchetypeTab } from '@/composables/useArchetypeTab'
 import { errorMessage } from '@/lib/commands'
-import { useArchetypeDeckMatchups } from '@/lib/queries'
+import { useArchetypeDeckMatchupStyles, useArchetypeDeckMatchups } from '@/lib/queries'
 
 // The deck index's archetype Matchups tab (0.x `decks/archetypes/Matchups`):
-// the spread of every deck of the archetype.
+// the record by opponent style and the spread of every deck of the archetype.
 const { archetypeId, format, timeframe, settings, shell, error, setTimeframe } = useArchetypeTab()
 const { data: matchups, error: matchupsError } = useArchetypeDeckMatchups(archetypeId, format, timeframe)
+const { data: styles } = useArchetypeDeckMatchupStyles(archetypeId, format, timeframe)
 const search = ref('')
 </script>
 
@@ -34,6 +36,7 @@ const search = ref('')
         <TimeframeFilter :model-value="timeframe" @update:model-value="setTimeframe" />
       </template>
 
+      <StyleRecord v-if="styles && !matchupsError" :styles="styles" />
       <p v-if="matchupsError" class="text-sm text-destructive">
         Could not load the matchups: {{ errorMessage(matchupsError) }}
       </p>

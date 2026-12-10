@@ -12,7 +12,7 @@
 use archetypes::metagame::{
     SeenCard, Tile, Timeframe, TypicalCard, local_key_cards, mark_typical, tiles,
 };
-use archetypes::{Source, format_label};
+use archetypes::{Source, StyleShare, format_label, style_label, style_shares};
 use arena_match::rank_band::RankBand;
 use decks::stats::{Range, record_label};
 use mymtgo_api::{ArchetypeDeck, GlobalCard, GlobalShare, MetagameShares, format_slug};
@@ -21,7 +21,8 @@ use std::collections::HashMap;
 use store::Connection;
 use store::decks::CardRow;
 use store::metagame::{
-    ArchetypeDetail, local_month, metagame_window, month_window, typical_of_lists, window_days,
+    ArchetypeDetail, local_month, metagame_window, month_window, previous_window, styles_of,
+    typical_of_lists, window_days,
 };
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::DialogExt;
@@ -121,6 +122,34 @@ pub struct MetagameTileView {
     /// The cards fanned out on the tile: the website tile's, else up to
     /// four from the archetype's stored list.
     pub cards: Vec<TileCardView>,
+    /// The archetype's style key (`control`); `None` is Unclassified.
+    pub style: Option<String>,
+}
+
+/// One deck style's share of a window.
+#[derive(Debug, Clone, PartialEq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleShareView {
+    /// The style key; `None` is Unclassified.
+    pub key: Option<String>,
+    pub label: String,
+    pub matches: u32,
+    /// Percent, one decimal.
+    pub share: f64,
+    /// Points against the window before, one decimal.
+    pub change: Option<f64>,
+}
+
+impl From<&StyleShare> for StyleShareView {
+    fn from(row: &StyleShare) -> StyleShareView {
+        StyleShareView {
+            key: row.style.map(|style| style.key().to_string()),
+            label: style_label(row.style).to_string(),
+            matches: row.matches,
+            share: row.share,
+            change: row.change,
+        }
+    }
 }
 
 /// One card on a tile. A website card has only the remote images; a card
@@ -157,6 +186,9 @@ pub struct MetagamePage {
     pub tiles: Vec<MetagameTileView>,
     /// Matches without an opponent archetype (the footer line).
     pub without_archetype: u32,
+    /// The player's opponents by deck style, in style order, Unclassified
+    /// last; they sum to `total_matches`.
+    pub styles: Vec<StyleShareView>,
     pub global_state: GlobalState,
     /// Arena: every month with a match of the format, and the current one,
     /// newest first. Empty on MTGO.
@@ -392,11 +424,23 @@ struct ArenaMonth {
     months: Vec<MetagameMonthView>,
     month: String,
     range: Range,
+    /// The month before; `None` for a month that cannot be built.
+    previous_range: Option<Range>,
     bands: Vec<MetagameBandView>,
     /// The band shown; `None` for All.
     band: Option<RankBand>,
     /// The tokens of the band shown's matches; `None` for All.
     tokens: Option<Vec<String>>,
+}
+
+/// The month before `(year, month)`; January's is December of the year
+/// before.
+pub fn previous_month(year: i32, month: u32) -> (i32, u32) {
+    if month <= 1 {
+        (year - 1, 12)
+    } else {
+        (year, month - 1)
+    }
 }
 
 /// The Arena month and band of the page for the format `key` (`None`
@@ -433,6 +477,8 @@ fn arena_month(
         _ => current,
     };
     let range = month_window(year, month, tz).unwrap_or_else(Range::all_time);
+    let (previous_year, previous) = previous_month(year, month);
+    let previous_range = month_window(previous_year, previous, tz);
 
     let tokens = match key {
         Some(key) => {
@@ -468,6 +514,7 @@ fn arena_month(
             .collect(),
         month: month_key(year, month),
         range,
+        previous_range,
         bands,
         band: chosen.as_ref().map(|(each, _)| *each),
         tokens: chosen.map(|(_, bucket)| bucket),
@@ -544,6 +591,7 @@ pub fn metagame_page(
         total_matches: 0,
         tiles: Vec::new(),
         without_archetype: 0,
+        styles: Vec::new(),
         global_state: GlobalState::Unavailable,
         months: Vec::new(),
         month: None,
@@ -551,7 +599,18 @@ pub fn metagame_page(
         band: None,
     };
     let mut tokens = None;
+    // The window before, for the style changes: the 7 or 30 days before, or
+    // the month before (Arena, never with a rank band: its tokens belong to
+    // its own month). None for all time.
+    let mut previous = if arena {
+        None
+    } else {
+        previous_window(timeframe, now_ms, tz)
+    };
     if let Some(arena) = arena_month {
+        if arena.tokens.is_none() {
+            previous = arena.previous_range;
+        }
         page.months = arena.months;
         page.month = Some(arena.month);
         page.bands = arena.bands;
@@ -588,11 +647,23 @@ pub fn metagame_page(
         GlobalState::Ready => Some(shares.as_slice()),
         _ => None,
     };
+    let current_styles = styles_of(&data);
+    let previous_styles = match previous {
+        Some(range) => {
+            let before =
+                store::metagame::metagame_data(conn, account, scope.platform, &key, range, None)
+                    .map_err(storage)?;
+            Some(styles_of(&before))
+        }
+        None => None,
+    };
+    let styles = style_shares(&current_styles, previous_styles.as_deref());
     let faced = tiles(data.faced, data.total, global);
     let mut cards = tile_cards(conn, &faced, &rows)?;
     page.total_matches = data.total;
     page.without_archetype = data.without_archetype;
     page.global_state = state;
+    page.styles = styles.iter().map(StyleShareView::from).collect();
     page.tiles = faced
         .into_iter()
         .map(|tile| MetagameTileView {
@@ -613,6 +684,7 @@ pub fn metagame_page(
             comparable: tile.comparable,
             global_share: tile.global_share,
             difference: tile.difference,
+            style: tile.style.map(|style| style.key().to_string()),
         })
         .collect();
     Ok(page)

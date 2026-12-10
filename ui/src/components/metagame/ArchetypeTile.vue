@@ -10,6 +10,7 @@ import MatchRecord from '@/components/decks/MatchRecord.vue'
 import WinRateBar from '@/components/decks/WinRateBar.vue'
 import ManaColors from '@/components/mana/ManaColors.vue'
 import { Card } from '@/components/ui/card'
+import { styleBackground, styleLabel } from '@/lib/styles'
 import { sourceBadge } from '@/lib/archetypes'
 import { archetypeLocation, differenceTone, globalText, shareText, tileBackdrop } from '@/lib/metagame'
 
@@ -64,11 +65,22 @@ const record = computed<RecordView>(() => ({
 
       <div class="relative flex min-h-11 min-w-0 items-center gap-2 px-4 pt-3.5">
         <span class="truncate text-base leading-tight font-semibold [text-shadow:_0_1px_4px_rgb(0_0_0_/_80%)]" :title="tile.name">{{ tile.name }}</span>
-        <ManaColors
-          v-if="tile.colors.length > 0"
-          :colors="tile.colors"
-          class="ml-auto shrink-0 rounded-full border border-white/10 bg-black/60 px-2 py-1 shadow shadow-black/50 backdrop-blur-sm"
-        />
+        <div class="ml-auto flex shrink-0 items-center gap-2">
+          <!-- The deck style: a dot in its colour, named on hover. None for Unclassified. -->
+          <span
+            v-if="tile.style"
+            class="size-2.5 shrink-0 rounded-full shadow shadow-black/50"
+            :class="styleBackground(tile.style)"
+            :title="styleLabel(tile.style)"
+            :aria-label="`${styleLabel(tile.style)} style`"
+            role="img"
+          />
+          <ManaColors
+            v-if="tile.colors.length > 0"
+            :colors="tile.colors"
+            class="shrink-0 rounded-full border border-white/10 bg-black/60 px-2 py-1 shadow shadow-black/50 backdrop-blur-sm"
+          />
+        </div>
       </div>
 
       <!-- The cards the archetype is built on, overlapping a little like a

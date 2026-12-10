@@ -562,6 +562,46 @@ pub(crate) fn color_list(identity: Option<&str>) -> Vec<String> {
     colors
 }
 
+/// One deck style's record, for the deck Matchups page and the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct StyleRecordView {
+    /// The style key; `None` is Unclassified.
+    pub key: Option<String>,
+    pub label: String,
+    pub matches: u32,
+    pub wins: u32,
+    pub losses: u32,
+    pub draws: u32,
+    pub win_rate: u32,
+    /// `W - L` or `W - L - D`.
+    pub record: String,
+}
+
+impl From<&archetypes::StyleRecord> for StyleRecordView {
+    fn from(row: &archetypes::StyleRecord) -> StyleRecordView {
+        StyleRecordView {
+            key: row.style.map(|style| style.key().to_string()),
+            label: archetypes::style_label(row.style).to_string(),
+            matches: row.record.total,
+            wins: row.record.wins,
+            losses: row.record.losses,
+            draws: row.record.draws,
+            win_rate: row.record.win_rate,
+            record: record_label(&row.record),
+        }
+    }
+}
+
+/// The records by style of `(style, record)` rows: empty with fewer than two
+/// styles.
+pub fn style_record_views(rows: &[(Option<archetypes::Super>, Record)]) -> Vec<StyleRecordView> {
+    archetypes::style_records(rows)
+        .iter()
+        .map(StyleRecordView::from)
+        .collect()
+}
+
 pub fn record_view(record: &Record) -> RecordView {
     RecordView {
         wins: record.wins,

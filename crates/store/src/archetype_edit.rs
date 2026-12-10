@@ -106,10 +106,13 @@ pub enum ArchetypeEdit {
     /// filled into a held downloaded row without one. A held definition is
     /// left for the change check; manual and fallback rows are never
     /// touched. `format` is used when the definition has none (a
-    /// `/decklist` fallback definition holds only cards).
+    /// `/decklist` fallback definition holds only cards). `style` is the
+    /// archetype's super from the check, written to the downloaded row;
+    /// `None` leaves a stored style alone.
     EnsureDownloaded {
         definition: Box<archetypes::Definition>,
         format: String,
+        style: Option<archetypes::Super>,
         now_ms: i64,
     },
     /// The change check's plan (spec section 5, `archetypes::plan_changes`),
@@ -140,6 +143,9 @@ pub enum ArchetypeEdit {
     /// already) and fallbacks are never written. Answers `OfflineHeld`.
     HoldOffline {
         definitions: Vec<archetypes::Definition>,
+        /// The check's style per uuid: a new held row takes its uuid's; a
+        /// converted row keeps its own column.
+        styles: Vec<(String, Option<archetypes::Super>)>,
         now_ms: i64,
     },
     /// Going back online (2026-10-27 offline download design section 5):
@@ -163,6 +169,9 @@ pub enum ArchetypeEdit {
         format: String,
         color_identity: Option<String>,
         variant: Option<Vec<ManualCard>>,
+        /// Required for a `manual` row, `None` for a commander row's
+        /// name-only edit (its style stays null).
+        style: Option<archetypes::Super>,
         now_ms: i64,
     },
     /// Remove one of a manual archetype's lists (0.x
@@ -340,8 +349,9 @@ pub fn edit_archetypes(
         ArchetypeEdit::ClearAllDetected => clear_all_detected(&tx)?,
         ArchetypeEdit::HoldOffline {
             definitions,
+            styles,
             now_ms,
-        } => hold_offline(&tx, definitions, *now_ms)?,
+        } => hold_offline(&tx, definitions, styles, *now_ms)?,
         ArchetypeEdit::ReleaseOffline { now_ms } => release_offline(&tx, *now_ms)?,
         ArchetypeEdit::SetOpponent {
             match_ids,
@@ -359,9 +369,13 @@ pub fn edit_archetypes(
         ArchetypeEdit::EnsureDownloaded {
             definition,
             format,
+            style,
             now_ms,
         } => {
             write_definition(&tx, definition, Some(format), false, *now_ms)?;
+            if let Some(style) = style {
+                write_supers(&tx, &[(definition.uuid.clone(), Some(*style))])?;
+            }
             ArchetypeEditOutcome::done(Vec::new(), Vec::new())
         }
         ArchetypeEdit::ApplyDefinitions {
@@ -376,15 +390,19 @@ pub fn edit_archetypes(
             format,
             color_identity,
             variant,
+            style,
             now_ms,
         } => manual::update(
             &tx,
             *id,
-            name,
-            format,
-            color_identity.as_deref(),
-            variant.as_deref(),
-            *now_ms,
+            &manual::ManualUpdate {
+                name,
+                format,
+                color_identity: color_identity.as_deref(),
+                variant: variant.as_deref(),
+                style: *style,
+                now_ms: *now_ms,
+            },
         )?,
         ArchetypeEdit::RemoveVariant { id, list } => manual::remove_variant(&tx, *id, *list)?,
         ArchetypeEdit::ReassignVariant {
@@ -870,6 +888,7 @@ fn write_definition(
 fn hold_offline(
     tx: &Transaction,
     definitions: &[archetypes::Definition],
+    styles: &[(String, Option<archetypes::Super>)],
     now_ms: i64,
 ) -> Result<ArchetypeEditOutcome, StoreError> {
     let mut held = OfflineHeld::default();
@@ -888,6 +907,10 @@ fn hold_offline(
             name => name.to_string(),
         };
         let colors = archetypes::normalize_colors(definition.color_identity.as_deref());
+        let style = styles
+            .iter()
+            .find(|(uuid, _)| *uuid == definition.uuid)
+            .and_then(|(_, style)| *style);
         let row: Option<(i64, String)> = tx
             .prepare_cached("SELECT id, source FROM archetypes WHERE uuid = ?1")?
             .query_row([&definition.uuid], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -896,14 +919,15 @@ fn hold_offline(
             None => {
                 tx.prepare_cached(
                     "INSERT INTO archetypes (uuid, name, format, color_identity, source,
-                         offline_held, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 'manual', 1, ?5, ?5)",
+                         offline_held, super, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, 'manual', 1, ?5, ?6, ?6)",
                 )?
                 .execute(params![
                     definition.uuid,
                     name,
                     format,
                     colors,
+                    style.map(archetypes::Super::key),
                     now_ms
                 ])?;
                 held.added += 1;
@@ -1003,6 +1027,7 @@ fn apply_definitions(
         )?
         .execute(params![uuid, now_ms])?;
     }
+    write_supers(tx, &plan.supers)?;
     matches.extend(redetect(tx, &plan.redetect)?);
     if let Some(at) = checked_at {
         tx.prepare_cached(
@@ -1016,6 +1041,29 @@ fn apply_definitions(
     decks.sort_unstable();
     decks.dedup();
     Ok(ArchetypeEditOutcome::done(matches, decks))
+}
+
+/// Write the check's styles to downloaded rows, only where the value
+/// differs. Manual, commander and fallback rows (and every offline held
+/// row, which is `manual`) are never touched, an unheld uuid matches
+/// nothing, and neither the definition version nor `updated_at` changes.
+/// `None` clears a style. Returns the rows changed.
+fn write_supers(
+    tx: &Transaction,
+    supers: &[(String, Option<archetypes::Super>)],
+) -> Result<u32, StoreError> {
+    let mut changed = 0;
+    for (uuid, style) in supers {
+        let key = style.map(archetypes::Super::key);
+        changed += tx
+            .prepare_cached(
+                "UPDATE archetypes SET super = ?2
+                 WHERE uuid = ?1 AND source = 'downloaded' AND offline_held = 0
+                   AND super IS NOT ?2",
+            )?
+            .execute(params![uuid, key])? as u32;
+    }
+    Ok(changed)
 }
 
 /// A downloaded row's id by uuid, `None` for an unheld, manual or fallback
@@ -1958,6 +2006,7 @@ mod tests {
         let ensure = |definition: archetypes::Definition| ArchetypeEdit::EnsureDownloaded {
             definition: Box::new(definition),
             format: "modern".to_string(),
+            style: None,
             now_ms: 6_000,
         };
         assert_eq!(
@@ -2104,6 +2153,7 @@ mod tests {
                     .collect(),
                 retire: retired.iter().map(|uuid| uuid.to_string()).collect(),
                 redetect: archetypes::Redetect::default(),
+                supers: Vec::new(),
             },
             checked_at: None,
             now_ms: 7_000,
@@ -2726,6 +2776,7 @@ mod tests {
             conn,
             &ArchetypeEdit::HoldOffline {
                 definitions,
+                styles: Vec::new(),
                 now_ms: 9_000,
             },
         )
@@ -2791,6 +2842,58 @@ mod tests {
         );
         assert_eq!(head(&conn, "q-own").0, "Qown");
         assert!(list(&conn, "q-own").is_empty());
+    }
+
+    #[test]
+    fn hold_offline_gives_new_rows_their_style_and_converted_rows_keep_theirs() {
+        let (_dir, mut conn) = db("archetype-edit-hold-styles");
+        let met = insert_archetype(&conn, "q-met", "Qmet", Some("modern"), "downloaded");
+        conn.execute(
+            "UPDATE archetypes SET definition = '{}', definition_version = 'v1',
+                 super = 'combo' WHERE id = ?1",
+            [met],
+        )
+        .expect("definition");
+        let outcome = edit_archetypes(
+            &mut conn,
+            &ArchetypeEdit::HoldOffline {
+                definitions: vec![
+                    definition("q-ramp", "Qramp", "v1"),
+                    definition("q-plain", "Qplain", "v1"),
+                    definition("q-met", "Qmet", "v2"),
+                ],
+                styles: vec![
+                    ("q-ramp".to_string(), Some(archetypes::Super::Ramp)),
+                    ("q-plain".to_string(), None),
+                    ("q-met".to_string(), Some(archetypes::Super::Aggro)),
+                ],
+                now_ms: 9_000,
+            },
+        )
+        .expect("hold");
+        assert_eq!(
+            outcome,
+            ArchetypeEditOutcome::OfflineHeld(OfflineHeld {
+                added: 2,
+                converted: 1,
+                skipped: 0,
+            })
+        );
+        let style = |uuid: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT super FROM archetypes WHERE uuid = ?1",
+                [uuid],
+                |row| row.get(0),
+            )
+            .expect("super")
+        };
+        assert_eq!(style("q-ramp"), Some("ramp".to_string()));
+        assert_eq!(style("q-plain"), None);
+        assert_eq!(
+            style("q-met"),
+            Some("combo".to_string()),
+            "converted keeps its own"
+        );
     }
 
     /// Pressing Download again never writes over a row the player owns now.
@@ -3072,5 +3175,182 @@ mod tests {
             done(Vec::new(), Vec::new())
         );
         assert_eq!(marker(&conn, 1), None);
+    }
+
+    fn super_of(conn: &Connection, uuid: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT super FROM archetypes WHERE uuid = ?1",
+            [uuid],
+            |row| row.get(0),
+        )
+        .expect("row")
+    }
+
+    fn supers_plan(supers: Vec<(&str, Option<archetypes::Super>)>) -> ArchetypeEdit {
+        ArchetypeEdit::ApplyDefinitions {
+            plan: archetypes::ChangePlan {
+                supers: supers
+                    .into_iter()
+                    .map(|(uuid, style)| (uuid.to_string(), style))
+                    .collect(),
+                ..archetypes::ChangePlan::default()
+            },
+            checked_at: None,
+            now_ms: 9_000,
+        }
+    }
+
+    #[test]
+    fn apply_definitions_writes_supers_on_downloaded_rows_only() {
+        let (_dir, mut conn) = db("archetype-edit-supers");
+        use crate::archetypes::tests::insert_archetype as add;
+        add(&conn, "q-dl", "Qdl", Some("modern"), "downloaded");
+        add(&conn, "q-man", "Qman", Some("modern"), "manual");
+        add(&conn, "q-fb", "Qfb", None, "fallback");
+        add(&conn, "q-cmd", "Qcmd", Some("modern"), "commander");
+        add(&conn, "q-held", "Qheld", Some("modern"), "manual");
+        conn.execute(
+            "UPDATE archetypes SET offline_held = 1 WHERE uuid = 'q-held'",
+            [],
+        )
+        .expect("held");
+        conn.execute(
+            "UPDATE archetypes SET definition_version = 'v1', updated_at = 5 WHERE uuid = 'q-dl'",
+            [],
+        )
+        .expect("version");
+        let control = Some(archetypes::Super::Control);
+        let plan = supers_plan(vec![
+            ("q-dl", control),
+            ("q-man", control),
+            ("q-fb", control),
+            ("q-cmd", control),
+            ("q-held", control),
+            ("q-unheld", control),
+        ]);
+        edit_archetypes(&mut conn, &plan).expect("edit");
+        assert_eq!(super_of(&conn, "q-dl").as_deref(), Some("control"));
+        for uuid in ["q-man", "q-fb", "q-cmd", "q-held"] {
+            assert_eq!(super_of(&conn, uuid), None, "{uuid}");
+        }
+        assert_eq!(
+            number(
+                &conn,
+                "SELECT COUNT(*) FROM archetypes WHERE uuid = 'q-unheld'"
+            ),
+            0
+        );
+        let (version, updated): (String, i64) = conn
+            .query_row(
+                "SELECT definition_version, updated_at FROM archetypes WHERE uuid = 'q-dl'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("row");
+        assert_eq!((version.as_str(), updated), ("v1", 5));
+        edit_archetypes(&mut conn, &plan).expect("again");
+        assert_eq!(super_of(&conn, "q-dl").as_deref(), Some("control"));
+    }
+
+    #[test]
+    fn a_super_reaches_a_move_target() {
+        let (_dir, mut conn) = db("archetype-edit-supers-move");
+        use crate::archetypes::tests::insert_archetype as add;
+        add(&conn, "q-old", "Qold", Some("modern"), "downloaded");
+        add(&conn, "q-new", "Qnew", Some("modern"), "downloaded");
+        let plan = ArchetypeEdit::ApplyDefinitions {
+            plan: archetypes::ChangePlan {
+                moves: vec![("q-old".to_string(), "q-new".to_string())],
+                supers: vec![("q-new".to_string(), Some(archetypes::Super::Combo))],
+                ..archetypes::ChangePlan::default()
+            },
+            checked_at: None,
+            now_ms: 9_000,
+        };
+        edit_archetypes(&mut conn, &plan).expect("edit");
+        assert_eq!(super_of(&conn, "q-new").as_deref(), Some("combo"));
+        assert_eq!(
+            number(
+                &conn,
+                "SELECT COUNT(*) FROM archetypes WHERE uuid = 'q-old'"
+            ),
+            0,
+            "the old row is gone"
+        );
+    }
+
+    #[test]
+    fn a_null_super_clears_one() {
+        let (_dir, mut conn) = db("archetype-edit-supers-clear");
+        crate::archetypes::tests::insert_archetype(
+            &conn,
+            "q-dl",
+            "Qdl",
+            Some("modern"),
+            "downloaded",
+        );
+        edit_archetypes(
+            &mut conn,
+            &supers_plan(vec![("q-dl", Some(archetypes::Super::Tempo))]),
+        )
+        .expect("set");
+        assert_eq!(super_of(&conn, "q-dl").as_deref(), Some("tempo"));
+        edit_archetypes(&mut conn, &supers_plan(vec![("q-dl", None)])).expect("clear");
+        assert_eq!(super_of(&conn, "q-dl"), None);
+    }
+
+    #[test]
+    fn a_replace_keeps_the_existing_super() {
+        let (_dir, mut conn) = db("archetype-edit-supers-replace");
+        crate::archetypes::tests::insert_archetype(
+            &conn,
+            "q-dl",
+            "Qdl",
+            Some("modern"),
+            "downloaded",
+        );
+        edit_archetypes(
+            &mut conn,
+            &supers_plan(vec![("q-dl", Some(archetypes::Super::Aggro))]),
+        )
+        .expect("set");
+        edit_archetypes(
+            &mut conn,
+            &apply(vec![definition("q-dl", "Qnew", "v2")], &[], &[]),
+        )
+        .expect("replace");
+        assert_eq!(super_of(&conn, "q-dl").as_deref(), Some("aggro"));
+    }
+
+    fn ensure_with(uuid: &str, style: Option<archetypes::Super>) -> ArchetypeEdit {
+        ArchetypeEdit::EnsureDownloaded {
+            definition: Box::new(definition(uuid, "Qens", "v1")),
+            format: "modern".to_string(),
+            style,
+            now_ms: 6_000,
+        }
+    }
+
+    #[test]
+    fn ensure_downloaded_writes_its_style() {
+        let (_dir, mut conn) = db("archetype-edit-ensure-style");
+        edit_archetypes(
+            &mut conn,
+            &ensure_with("q-new", Some(archetypes::Super::Ramp)),
+        )
+        .expect("edit");
+        assert_eq!(super_of(&conn, "q-new").as_deref(), Some("ramp"));
+    }
+
+    #[test]
+    fn ensure_downloaded_without_a_style_keeps_an_existing_one() {
+        let (_dir, mut conn) = db("archetype-edit-ensure-keep-style");
+        edit_archetypes(
+            &mut conn,
+            &ensure_with("q-new", Some(archetypes::Super::Midrange)),
+        )
+        .expect("first");
+        edit_archetypes(&mut conn, &ensure_with("q-new", None)).expect("second");
+        assert_eq!(super_of(&conn, "q-new").as_deref(), Some("midrange"));
     }
 }

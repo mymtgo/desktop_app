@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::definition::Definition;
+use crate::supers::Super;
 
 /// The check's answer (spec section 16.3). Unchanged uuids are in none of
 /// the lists.
@@ -20,6 +21,9 @@ pub struct DefinitionsCheck {
     pub moved: Vec<(String, String)>,
     /// Inactive or unknown on the server.
     pub retired: Vec<String>,
+    /// The style of every active answered uuid (none when unclassified),
+    /// sorted by uuid. Absent from an old API answer.
+    pub supers: Vec<(String, Option<Super>)>,
 }
 
 /// One downloaded archetype v1 holds, as the check sees it.
@@ -60,6 +64,10 @@ pub struct ChangePlan {
     /// Held uuids the server retired (matches keep them).
     pub retire: Vec<String>,
     pub redetect: Redetect,
+    /// The style of every active answered uuid, written to downloaded rows
+    /// after the moves (so a move target is held). `None` clears one. Never
+    /// changes a definition version and never asks for detection again.
+    pub supers: Vec<(String, Option<Super>)>,
 }
 
 impl ChangePlan {
@@ -69,6 +77,7 @@ impl ChangePlan {
             && self.moves.is_empty()
             && self.retire.is_empty()
             && self.redetect.is_empty()
+            && self.supers.is_empty()
     }
 }
 
@@ -137,6 +146,7 @@ pub fn plan_changes(held: &[HeldDefinition], check: &DefinitionsCheck) -> Change
     plan.retire = retire.into_iter().collect();
 
     plan.redetect = redetect_for(&plan.replace, &held_by_uuid);
+    plan.supers = check.supers.clone();
     plan
 }
 
@@ -144,8 +154,9 @@ pub fn plan_changes(held: &[HeldDefinition], check: &DefinitionsCheck) -> Change
 /// `replace` in chunks of `per_slice` definitions, each with the
 /// re-detection its own definitions cause (so a definition and its
 /// re-detection commit together, and a later slice failing loses nothing
-/// that already committed), then one last slice with the moves and
-/// retirements. Always at least one slice (an empty answer still records
+/// that already committed), then one last slice with the moves,
+/// retirements and styles (after the moves, so a move target row exists).
+/// Always at least one slice (an empty answer still records
 /// that the check ran).
 pub fn plan_slices(
     held: &[HeldDefinition],
@@ -166,6 +177,7 @@ pub fn plan_slices(
     slices.push(ChangePlan {
         moves: plan.moves,
         retire: plan.retire,
+        supers: plan.supers,
         ..ChangePlan::default()
     });
     slices
@@ -280,6 +292,7 @@ mod tests {
             changed: vec![definition("q-a", "v2", "modern")],
             moved: moved(&[("q-gone", "q-a")]),
             retired: vec!["q-old".to_string()],
+            ..DefinitionsCheck::default()
         };
         let mut retired = held("q-old", Some("v1"));
         retired.retired = true;
@@ -317,6 +330,7 @@ mod tests {
                 ("q-unheld", "q-c"),
             ]),
             retired: Vec::new(),
+            ..DefinitionsCheck::default()
         };
         let plan = plan_changes(&held, &check);
         assert_eq!(
@@ -389,6 +403,7 @@ mod tests {
             ],
             moved: moved(&[("q-a", "q-1")]),
             retired: vec!["q-b".to_string()],
+            ..DefinitionsCheck::default()
         };
         let slices = plan_slices(&held, &check, 2);
         assert_eq!(slices.len(), 3);
@@ -424,5 +439,50 @@ mod tests {
             1,
             "an empty answer still records the check"
         );
+    }
+
+    #[test]
+    fn plan_slices_puts_supers_in_the_last_slice() {
+        let held = [held("q-1", Some("v1"))];
+        let check = DefinitionsCheck {
+            changed: vec![
+                definition("q-1", "v2", "modern"),
+                definition("q-2", "v1", "modern"),
+                definition("q-3", "v1", "modern"),
+            ],
+            supers: vec![
+                ("q-1".to_string(), Some(Super::Aggro)),
+                ("q-2".to_string(), None),
+            ],
+            ..DefinitionsCheck::default()
+        };
+        let slices = plan_slices(&held, &check, 2);
+        assert_eq!(slices.len(), 3);
+        assert!(slices[0].supers.is_empty() && slices[1].supers.is_empty());
+        assert_eq!(slices[2].supers, check.supers);
+    }
+
+    #[test]
+    fn a_plan_with_only_supers_is_not_empty() {
+        let check = DefinitionsCheck {
+            supers: vec![("q-a".to_string(), Some(Super::Ramp))],
+            ..DefinitionsCheck::default()
+        };
+        let plan = plan_changes(&[held("q-a", Some("v1"))], &check);
+        assert!(!plan.is_empty());
+        assert_eq!(plan.supers, check.supers);
+    }
+
+    #[test]
+    fn supers_do_not_redetect() {
+        let check = DefinitionsCheck {
+            supers: vec![("q-a".to_string(), Some(Super::Tempo))],
+            ..DefinitionsCheck::default()
+        };
+        let held = [held("q-a", Some("v1"))];
+        assert!(plan_changes(&held, &check).redetect.is_empty());
+        for slice in plan_slices(&held, &check, 2) {
+            assert!(slice.redetect.is_empty());
+        }
     }
 }

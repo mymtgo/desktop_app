@@ -82,6 +82,9 @@ pub struct ArchetypeRow {
     pub incomplete: bool,
     /// A server archetype held as Custom by the offline download.
     pub offline_held: bool,
+    /// The archetype's style, `None` when unclassified (or a stored value
+    /// this build does not know).
+    pub style: Option<archetypes::Super>,
     pub created_at: i64,
     pub updated_at: i64,
     /// The parent it was merged into.
@@ -171,7 +174,7 @@ pub fn archetype(conn: &Connection, id: i64) -> Result<Option<ArchetypeRow>, Sto
         .prepare_cached(
             "SELECT id, uuid, name, format, color_identity, source, offline_held,
                  definition_version, retired_at, source_match_id, incomplete, created_at,
-                 updated_at, merged_into_id
+                 updated_at, merged_into_id, super
              FROM archetypes WHERE id = ?1",
         )?
         .query_row([id], |row| {
@@ -185,6 +188,7 @@ pub fn archetype(conn: &Connection, id: i64) -> Result<Option<ArchetypeRow>, Sto
                 row.get::<_, i64>(12)?,
                 row.get::<_, Option<i64>>(13)?,
                 row.get::<_, bool>(6)?,
+                row.get::<_, Option<String>>(14)?,
             ))
         })
         .optional()?;
@@ -198,6 +202,7 @@ pub fn archetype(conn: &Connection, id: i64) -> Result<Option<ArchetypeRow>, Sto
         updated,
         into,
         offline_held,
+        style,
     )) = row
     else {
         return Ok(None);
@@ -230,6 +235,7 @@ pub fn archetype(conn: &Connection, id: i64) -> Result<Option<ArchetypeRow>, Sto
         source_match_id,
         incomplete: incomplete == 1,
         offline_held,
+        style: style.as_deref().and_then(archetypes::Super::parse),
         created_at: created,
         updated_at: updated,
         merged_into,
@@ -895,6 +901,8 @@ pub struct ManageRow {
     pub variants: u32,
     /// Complete listed matches whose opponent seat is this archetype.
     pub matches_faced: u32,
+    /// The archetype's style, `None` when unclassified.
+    pub style: Option<archetypes::Super>,
 }
 
 /// One manage page.
@@ -939,7 +947,7 @@ pub fn manage_archetypes(conn: &Connection, query: &ManageQuery) -> Result<Manag
              (SELECT COUNT(*) FROM match_archetypes x
                   JOIN listed_matches m ON m.id = x.match_id
                   WHERE x.archetype_id = a.id AND x.is_opponent = 1 AND m.state = 'complete'),
-             a.offline_held, p.offline_held
+             a.offline_held, p.offline_held, a.super
          FROM archetypes a
          LEFT JOIN archetypes p ON p.id = a.merged_into_id
          WHERE {filter}
@@ -982,6 +990,10 @@ pub fn manage_archetypes(conn: &Connection, query: &ManageQuery) -> Result<Manag
             merged_into,
             variants: row.get(14)?,
             matches_faced: row.get(15)?,
+            style: row
+                .get::<_, Option<String>>(18)?
+                .as_deref()
+                .and_then(archetypes::Super::parse),
         });
     }
     let mut formats = Vec::new();
@@ -1277,7 +1289,8 @@ pub(crate) mod tests {
                 "incomplete",
                 "created_at",
                 "updated_at",
-                "offline_held"
+                "offline_held",
+                "super"
             ]
         );
         assert_eq!(
@@ -1555,6 +1568,43 @@ pub(crate) mod tests {
         let children: Vec<i64> = parent_row.merged_from.iter().map(|from| from.id).collect();
         assert_eq!(children, [first, second]);
         assert_eq!(archetype(&conn, 999).expect("read"), None);
+    }
+
+    #[test]
+    fn an_archetype_reads_its_stored_style() {
+        let (_dir, conn) = db("archetypes-row-style");
+        let styled = insert_archetype(&conn, "q-s", "Qs", Some("modern"), "downloaded");
+        let plain = insert_archetype(&conn, "q-p", "Qp", Some("modern"), "downloaded");
+        conn.execute(
+            "UPDATE archetypes SET super = 'combo' WHERE id = ?1",
+            [styled],
+        )
+        .expect("style");
+        let read = |id| archetype(&conn, id).expect("read").expect("found").style;
+        assert_eq!(read(styled), Some(archetypes::Super::Combo));
+        assert_eq!(read(plain), None);
+    }
+
+    #[test]
+    fn manage_rows_read_each_rows_style() {
+        let (_dir, conn) = db("archetypes-manage-style");
+        let styled = insert_archetype(&conn, "q-s", "Qs", Some("modern"), "manual");
+        insert_archetype(&conn, "q-p", "Qp", Some("modern"), "manual");
+        conn.execute(
+            "UPDATE archetypes SET super = 'tempo' WHERE id = ?1",
+            [styled],
+        )
+        .expect("style");
+        let page = manage_archetypes(&conn, &ManageQuery::default()).expect("manage");
+        let style_of = |name: &str| {
+            page.rows
+                .iter()
+                .find(|row| row.archetype.name == name)
+                .expect("row")
+                .style
+        };
+        assert_eq!(style_of("Qs"), Some(archetypes::Super::Tempo));
+        assert_eq!(style_of("Qp"), None);
     }
 
     #[test]

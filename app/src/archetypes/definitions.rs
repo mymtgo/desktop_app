@@ -11,7 +11,7 @@
 //! backfill never floods the API; detection the player asked for waits
 //! `ASKED_API_PAUSE_MS`. Blocking: runs on the `archetypes` worker only.
 
-use archetypes::{Definition, DefinitionCard, DefinitionsCheck, ObservedCard, colors_of};
+use archetypes::{Definition, DefinitionCard, DefinitionsCheck, ObservedCard, Super, colors_of};
 use mymtgo_api::{ApiError, is_not_deployed};
 
 use crate::api::reference::{check_definitions, fetch_decklist};
@@ -172,11 +172,30 @@ pub fn definition_for(check: &DefinitionsCheck, uuid: &str) -> Option<Definition
         .cloned()
 }
 
+/// The style the check gave for `uuid`: its own, or that of the archetype
+/// it moved to. `None` when retired, unknown, absent or unclassified.
+pub fn style_for(check: &DefinitionsCheck, uuid: &str) -> Option<Super> {
+    let target = check
+        .moved
+        .iter()
+        .find(|(from, _)| from == uuid)
+        .map_or(uuid, |(_, to)| to.as_str());
+    check
+        .supers
+        .iter()
+        .find(|(super_uuid, _)| super_uuid == target)
+        .and_then(|(_, style)| *style)
+}
+
 /// What asking for one archetype's definition came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DefinitionReply {
-    /// Boxed: a definition is large and the other answers are empty.
-    Found(Box<Definition>),
+    /// Boxed: a definition is large and the other answers are empty. The
+    /// style is the check's super for it; `None` leaves a stored style alone.
+    Found {
+        definition: Box<Definition>,
+        style: Option<Super>,
+    },
     /// The server answered: retired, or unknown to it. Asking again gets
     /// the same.
     Gone,
@@ -189,7 +208,7 @@ impl DefinitionReply {
     /// The definition, if one was found.
     pub fn found(self) -> Option<Definition> {
         match self {
-            DefinitionReply::Found(definition) => Some(*definition),
+            DefinitionReply::Found { definition, .. } => Some(*definition),
             DefinitionReply::Gone | DefinitionReply::Failed => None,
         }
     }
@@ -204,7 +223,10 @@ pub fn fetch_definition(api: &ApiState, pacer: &mut Pacer, uuid: &str) -> Defini
     }
     match check_versions(api, pacer, &[(uuid.to_string(), None)]) {
         CheckReply::Answer(check) => match definition_for(&check, uuid) {
-            Some(definition) => DefinitionReply::Found(Box::new(definition)),
+            Some(definition) => DefinitionReply::Found {
+                definition: Box::new(definition),
+                style: style_for(&check, uuid),
+            },
             None => DefinitionReply::Gone,
         },
         CheckReply::NotDeployed => decklist_definition(api, pacer, uuid),
@@ -243,22 +265,25 @@ fn decklist_definition(api: &ApiState, pacer: &mut Pacer, uuid: &str) -> Definit
             mana_cost: None,
         })
         .collect();
-    DefinitionReply::Found(Box::new(Definition {
-        uuid: uuid.to_string(),
-        color_identity: colors_of(&observed),
-        cards: cards
-            .into_iter()
-            .map(|card| DefinitionCard {
-                mtgo_id: i64::from(card.mtgo_id),
-                arena_id: None,
-                oracle_id: Some(card.oracle_id),
-                name: card.name,
-                quantity: card.quantity,
-                sideboard: card.sideboard,
-            })
-            .collect(),
-        ..Definition::default()
-    }))
+    DefinitionReply::Found {
+        style: None,
+        definition: Box::new(Definition {
+            uuid: uuid.to_string(),
+            color_identity: colors_of(&observed),
+            cards: cards
+                .into_iter()
+                .map(|card| DefinitionCard {
+                    mtgo_id: i64::from(card.mtgo_id),
+                    arena_id: None,
+                    oracle_id: Some(card.oracle_id),
+                    name: card.name,
+                    quantity: card.quantity,
+                    sideboard: card.sideboard,
+                })
+                .collect(),
+            ..Definition::default()
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +377,59 @@ pub mod tests {
             .found()
             .expect("the target");
         assert_eq!(moved.uuid, "q-new");
+    }
+
+    /// The check's super for a uuid reaches the reply, and a move follows to
+    /// its target's style; a target with no entry, or an unclassified one,
+    /// gives none.
+    #[test]
+    fn a_first_download_carries_the_checks_style_and_a_move_follows_it() {
+        let stub = Stub::start(|_| {
+            Reply::json(
+                200,
+                &format!(
+                    r#"{{"changed":[{DEFINITION}],"moved":[{{"uuid":"q-old","to":"q-new"}}],"retired":[],"supers":{{"q-new":"ramp"}}}}"#
+                ),
+            )
+        });
+        let api = device_api(&stub.base_url, false);
+        let (mut pacer, _) = pacer();
+        for uuid in ["q-new", "q-old"] {
+            match fetch_definition(&api.state, &mut pacer, uuid) {
+                DefinitionReply::Found { style, .. } => {
+                    assert_eq!(style, Some(Super::Ramp), "{uuid}")
+                }
+                other => panic!("{uuid}: {other:?}"),
+            }
+        }
+        let check = DefinitionsCheck {
+            moved: vec![("q-lost".to_string(), "q-nostyle".to_string())],
+            supers: vec![("q-nostyle".to_string(), None)],
+            ..DefinitionsCheck::default()
+        };
+        assert_eq!(style_for(&check, "q-lost"), None, "unclassified");
+        assert_eq!(style_for(&check, "q-absent"), None, "absent");
+    }
+
+    #[test]
+    fn the_decklist_fallback_has_no_style() {
+        let stub = Stub::start(|request| {
+            if request.target == DEFINITIONS_CHECK_PATH {
+                Reply::json(404, r#"{"message":"Not Found"}"#)
+            } else {
+                Reply::json(
+                    200,
+                    r#"{"cards":[{"mtgo_id":501,"oracle_id":"q-oracle-a","name":"Qcard A",
+                        "type":"Creature","color_identity":"R","quantity":4,"sideboard":false}]}"#,
+                )
+            }
+        });
+        let api = device_api(&stub.base_url, false);
+        let (mut pacer, _) = pacer();
+        assert!(matches!(
+            fetch_definition(&api.state, &mut pacer, "q-new"),
+            DefinitionReply::Found { style: None, .. }
+        ));
     }
 
     // 0.x DetermineDeckArchetypeTest "returns null when the API archetype

@@ -48,6 +48,7 @@ table archetypes strict=1 without_rowid=0
   column 12 created_at INTEGER notnull=1 default=NULL pk=0
   column 13 updated_at INTEGER notnull=1 default=NULL pk=0
   column 14 offline_held INTEGER notnull=1 default=0 pk=0
+  column 15 super TEXT notnull=0 default=NULL pk=0
   check ((source = 'fallback') = (format IS NULL))
   check (definition IS NULL OR json_valid(definition))
   check (incomplete IN (0, 1))
@@ -55,6 +56,7 @@ table archetypes strict=1 without_rowid=0
   check (offline_held IN (0, 1))
   check (source = 'downloaded' OR definition IS NULL)
   check (source IN ('downloaded', 'manual', 'fallback', 'commander'))
+  check (super IS NULL OR super IN ('aggro', 'tempo', 'midrange', 'control', 'combo', 'ramp'))
   foreign key (merged_into_id) -> archetypes (id) on update NO ACTION on delete SET NULL match NONE
   foreign key (source_match_id) -> matches (id) on update NO ACTION on delete SET NULL match NONE
   index archetypes_format unique=0 origin=c partial=0 on (format, name): CREATE INDEX archetypes_format ON archetypes (format, name)

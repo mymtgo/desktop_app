@@ -553,8 +553,8 @@ impl Detector<'_> {
             return Ok(Held::Archetype(row.id));
         }
         // Held only by uuid: still an answer without its definition.
-        let definition = match self.lookups.definition(uuid) {
-            DefinitionReply::Found(definition) => definition,
+        let (definition, style) = match self.lookups.definition(uuid) {
+            DefinitionReply::Found { definition, style } => (definition, style),
             DefinitionReply::Gone => {
                 return Ok(held.map_or(Held::Unavailable, |row| Held::Archetype(row.id)));
             }
@@ -567,6 +567,7 @@ impl Detector<'_> {
         self.writer.edit(ArchetypeEdit::EnsureDownloaded {
             definition,
             format: key,
+            style,
             now_ms: (self.now_ms)(),
         })?;
         // A moved uuid answers with its target's definition.
@@ -862,7 +863,8 @@ impl Detector<'_> {
             if should_yield() || !self.lookups.api_allowed() {
                 break;
             }
-            let DefinitionReply::Found(definition) = self.lookups.definition(&uuid) else {
+            let DefinitionReply::Found { definition, style } = self.lookups.definition(&uuid)
+            else {
                 continue;
             };
             let format = held_uuid(self.reader, &uuid)
@@ -877,6 +879,7 @@ impl Detector<'_> {
             self.writer.edit(ArchetypeEdit::EnsureDownloaded {
                 definition,
                 format,
+                style,
                 now_ms: (self.now_ms)(),
             })?;
         }

@@ -202,6 +202,21 @@ export function useDeckMatchups(
   })
 }
 
+/** A deck's Matchups page, record by opponent style. */
+export function useDeckMatchupStyles(
+  id: Ref<number>,
+  version: Ref<number | null>,
+  timeframe: Ref<string>,
+  bestOf: Ref<BestOfView | null>,
+) {
+  return useQuery({
+    queryKey: computed(() => keys.deckMatchupStyles(id.value, version.value, timeframe.value, bestOf.value)),
+    queryFn: async ({ queryKey }) =>
+      unwrap(await commands.deckMatchupStyles(queryKey[2], queryKey[3], queryKey[4], queryKey[5])),
+    placeholderData: (previous, previousQuery) => (previousQuery?.queryKey[2] === id.value ? previous : undefined),
+  })
+}
+
 /** The Matchups drawer for one archetype, read while one is open. */
 export function useDeckMatchupDetail(
   id: Ref<number>,
@@ -276,6 +291,16 @@ export function useArchetypeDeckMatchups(archetypeId: Ref<number>, format: Ref<s
     queryKey: computed(() => keys.archetypeDeckMatchups(archetypeId.value, format.value, timeframe.value)),
     queryFn: async ({ queryKey }) =>
       unwrap(await commands.archetypeDeckMatchups(queryKey[2], queryKey[3], queryKey[4])),
+    placeholderData: keepPreviousData,
+  })
+}
+
+/** The archetype Matchups tab, record by opponent style. */
+export function useArchetypeDeckMatchupStyles(archetypeId: Ref<number>, format: Ref<string | null>, timeframe: Ref<string>) {
+  return useQuery({
+    queryKey: computed(() => keys.archetypeDeckMatchupStyles(archetypeId.value, format.value, timeframe.value)),
+    queryFn: async ({ queryKey }) =>
+      unwrap(await commands.archetypeDeckMatchupStyles(queryKey[2], queryKey[3], queryKey[4])),
     placeholderData: keepPreviousData,
   })
 }

@@ -6,6 +6,7 @@ import type { MatchupView } from '@/bindings'
 import ManaColors from '@/components/mana/ManaColors.vue'
 import { Card, CardContent } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { styleBackground, styleLabel } from '@/lib/styles'
 import {
   DEFAULT_SPREAD_SORT,
   LOW_DATA_THRESHOLD,
@@ -20,7 +21,8 @@ import {
 
 /**
  * A deck's results against each opponent archetype (0.x
- * `MatchupSpreadTable`): sortable columns, archetypes faced fewer than 4
+ * `MatchupSpreadTable`) with each archetype's deck style: sortable columns,
+ * archetypes faced fewer than 4
  * times under a divider. With `selectable`, a row click emits `select`
  * (the deck page opens the drawer); with `screenshots`, a right click
  * offers "Copy screenshot".
@@ -64,6 +66,9 @@ const columns = computed(() => spreadColumns(props.bo1))
             <TableHead class="cursor-pointer select-none" @click="toggle('name')">
               <span class="inline-flex items-center gap-1">Archetype <component :is="icon('name')" class="size-3" /></span>
             </TableHead>
+            <TableHead class="cursor-pointer select-none" @click="toggle('style')">
+              <span class="inline-flex items-center gap-1">Style <component :is="icon('style')" class="size-3" /></span>
+            </TableHead>
             <TableHead
               v-for="column in columns"
               :key="column.label"
@@ -80,7 +85,7 @@ const columns = computed(() => spreadColumns(props.bo1))
         <TableBody>
           <template v-for="(group, groupIndex) in [main, lowData]" :key="groupIndex">
             <TableRow v-if="groupIndex === 1 && group.length" class="pointer-events-none">
-              <TableCell :colspan="columns.length + 2" class="py-1.5">
+              <TableCell :colspan="columns.length + 3" class="py-1.5">
                 <div class="flex items-center gap-3">
                   <div class="h-px flex-1 bg-border" />
                   <span class="text-xs text-muted-foreground/60">Less than {{ LOW_DATA_THRESHOLD }} matches</span>
@@ -98,6 +103,12 @@ const columns = computed(() => spreadColumns(props.bo1))
                     <ManaColors :colors="matchup.colors" class="shrink-0" />
                   </TableCell>
                   <TableCell class="truncate">{{ matchup.name }}</TableCell>
+                  <TableCell>
+                    <span class="inline-flex items-center gap-1.5 text-muted-foreground">
+                      <span class="size-2 shrink-0 rounded-full" :class="styleBackground(matchup.style)" aria-hidden="true" />
+                      {{ styleLabel(matchup.style) || 'Unclassified' }}
+                    </span>
+                  </TableCell>
                   <TableCell class="text-right text-muted-foreground tabular-nums">{{ matchup.matchRecord }}</TableCell>
                   <TableCell class="text-right text-muted-foreground tabular-nums">{{ matchup.matches }}</TableCell>
                   <TableCell class="text-right">

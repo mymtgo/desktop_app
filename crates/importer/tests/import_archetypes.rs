@@ -577,6 +577,7 @@ fn the_import_rerun_keeps_v1_hand_edits() {
             format: "modern".to_string(),
             color_identity: Some("R".to_string()),
             variant: None,
+            style: Some(archetypes::Super::Aggro),
             now_ms: LATER,
         },
     );

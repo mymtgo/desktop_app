@@ -2,6 +2,7 @@ import type { GameStatsRowView, MatchHistoryView, MatchupView, PerGameView } fro
 import { matchesText, outcomeRecord, rateMove, spanText, type ChartRangeSummary } from './charts'
 import type { ChartRange } from './chartScrub'
 import { winRateTone } from './decks'
+import { STYLE_OPTIONS } from './styles'
 
 /**
  * Fewer matches than this and a matchup row sits below the "Less than 4
@@ -15,7 +16,7 @@ export const LOW_DATA_THRESHOLD = 4
  */
 export const MIN_MATCHES = 3
 
-export type SpreadSortKey = 'name' | 'matches' | 'record' | 'winrate' | 'game_winrate' | 'otp_winrate' | 'avg_turns'
+export type SpreadSortKey = 'name' | 'style' | 'matches' | 'record' | 'winrate' | 'game_winrate' | 'otp_winrate' | 'avg_turns'
 
 export type SpreadSort = { key: SpreadSortKey; desc: boolean }
 
@@ -37,16 +38,24 @@ export function spreadColumns(bo1: boolean): { key: SpreadSortKey; label: string
   return columns.filter((column) => column.label !== 'Games' && column.label !== 'Game %')
 }
 
-/** A header click: the same column flips, another starts descending (name ascending). */
+/** A header click: the same column flips, another starts descending (name and style ascending). */
 export function nextSpreadSort(current: SpreadSort, key: SpreadSortKey): SpreadSort {
   if (current.key === key) return { key, desc: !current.desc }
-  return { key, desc: key !== 'name' }
+  return { key, desc: key !== 'name' && key !== 'style' }
+}
+
+/** A style key's place in the fixed style order; Unclassified (null or unknown) sorts last. */
+function styleOrder(key: string | null): number {
+  const index = STYLE_OPTIONS.findIndex((option) => option.value === key)
+  return index === -1 ? STYLE_OPTIONS.length : index
 }
 
 function sortValue(matchup: MatchupView, key: SpreadSortKey): number | string {
   switch (key) {
     case 'name':
       return matchup.name
+    case 'style':
+      return styleOrder(matchup.style)
     case 'matches':
       return matchup.matches
     case 'record':

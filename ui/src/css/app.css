@@ -81,6 +81,14 @@
     --color-chart-5: var(--chart-5);
     --color-chart-indigo: var(--chart-indigo);
 
+    --color-style-aggro: var(--style-aggro);
+    --color-style-tempo: var(--style-tempo);
+    --color-style-midrange: var(--style-midrange);
+    --color-style-control: var(--style-control);
+    --color-style-combo: var(--style-combo);
+    --color-style-ramp: var(--style-ramp);
+    --color-style-unclassified: var(--style-unclassified);
+
     --color-sidebar: var(--sidebar);
     --color-sidebar-foreground: var(--sidebar-foreground);
     --color-sidebar-primary: var(--sidebar-primary);
@@ -110,6 +118,14 @@
 }
 
 :root {
+    /* Deck style fills (aggro to ramp, then Unclassified): the website's values, the same in both themes. */
+    --style-aggro: #f0654f;
+    --style-tempo: #3fc1d9;
+    --style-midrange: #8cc152;
+    --style-control: #7488f2;
+    --style-combo: #c77ae0;
+    --style-ramp: #e8b23c;
+    --style-unclassified: #7a7f87;
     --radius: 0.625rem;
     --background: oklch(1 0 0);
     --foreground: oklch(0.145 0 0);

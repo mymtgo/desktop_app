@@ -295,6 +295,10 @@ const LATER_MIGRATIONS: &[&str] = &[
     // event's name the sender's log gave, read by the league sync's refold.
     // No backfill.
     include_str!("migrations/0031_draft_synced_tournament.sql"),
+    // archetypes.super: the server's style label of a downloaded archetype
+    // (NULL when unclassified), written from the definitions check; never
+    // part of a definition version. No backfill.
+    include_str!("migrations/0032_archetype_supers.sql"),
 ];
 
 /// Embedded migrations: the baseline, then `LATER_MIGRATIONS`. The runner
@@ -2074,6 +2078,64 @@ mod tests {
         );
         let bad = conn.execute("UPDATE outbox SET sent_linked = 2", []);
         assert!(bad.is_err(), "sent_linked is 0 or 1");
+    }
+
+    #[test]
+    fn migration_0032_adds_archetype_super() {
+        let dir = TestDir::new("store-migration-0032");
+        let path = dir.join("mymtgo.sqlite");
+        baseline_with_rows(&path);
+        {
+            let mut conn = Connection::open(&path).expect("open");
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")
+                .expect("foreign keys off");
+            migrations()
+                .to_version(&mut conn, 31)
+                .expect("migration 31");
+            conn.execute_batch(
+                "INSERT INTO archetypes (id, uuid, name, format, color_identity, source,
+                     definition, definition_version, created_at, updated_at)
+                 VALUES (10, 'q-a10', 'Q Burn', 'modern', 'R', 'downloaded',
+                     '{\"k\":1}', 'v1', 1, 2);
+                 INSERT INTO archetypes (id, uuid, name, format, source, created_at, updated_at,
+                     offline_held)
+                 VALUES (11, 'q-a11', 'Q Hand', 'modern', 'manual', 3, 4, 1);
+                 INSERT INTO archetypes (id, uuid, name, source, created_at, updated_at)
+                 VALUES (12, 'q-a12', 'Q Fallback', 'fallback', 5, 6);",
+            )
+            .expect("rows");
+        }
+        let rows = "SELECT id, uuid, name, format, color_identity, source, definition,
+                definition_version, retired_at, merged_into_id, source_match_id, incomplete,
+                created_at, updated_at, offline_held
+             FROM archetypes WHERE ?1 = ?1 ORDER BY id";
+        let before = strings(&Connection::open(&path).expect("open"), rows, "");
+
+        let conn = open_writer(&path).expect("the migration runs");
+        assert_eq!(count(&conn, "PRAGMA user_version"), migration_count());
+        assert_eq!(strings(&conn, rows, ""), before, "rows keep their data");
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM archetypes WHERE super IS NOT NULL"
+            ),
+            0,
+            "no backfill"
+        );
+        conn.execute("UPDATE archetypes SET super = 'control' WHERE id = 10", [])
+            .expect("a valid style");
+        assert!(
+            conn.execute("UPDATE archetypes SET super = 'tribal' WHERE id = 10", [])
+                .is_err(),
+            "the CHECK refuses an unknown style"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM archetypes WHERE super = 'control'"
+            ),
+            1
+        );
     }
 
     #[test]
