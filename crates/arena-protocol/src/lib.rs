@@ -12,7 +12,9 @@ pub use clock::{HeaderClock, detect_day_first, dotnet_ticks_to_ms, header_time};
 pub use decode::{
     ArenaEvent, CardCount, Course, RankReading, ResultEntry, Scope, Seat, decode_all,
 };
-pub use event_name::{EventName, commander_format_code, parse_event_name};
+pub use event_name::{
+    ARENA_CUBE_CODE, ARENA_CUBE_NAME, EventName, commander_format_code, parse_event_name,
+};
 pub use game_message::{
     GameMessage, INTERMISSION_TYPE, MessageSource, game_messages, is_intermission_json,
 };

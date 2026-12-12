@@ -2780,3 +2780,15 @@ fn an_arena_run_shows_its_course_record_and_its_untracked_matches() {
     let row = run_row(&mtgo, &CardFactsMap::new(), &HashMap::new(), chrono_tz::UTC);
     assert_eq!((row.wins, row.losses, row.untracked_matches), (0, 0, 0));
 }
+
+// Arena Cube names no set: its run reads as the cube, never `ARENACUBE`.
+#[test]
+fn an_arena_cube_run_reads_as_arena_cube() {
+    let mut cube = limited_run_for("arena:q-cube", None, &[]);
+    cube.run.set_code = Some(arena_protocol::ARENA_CUBE_CODE.to_string());
+    assert_eq!(set_label(&cube).as_deref(), Some("Arena Cube"));
+
+    let mut draft = limited_run_for("arena:q-draft", None, &[]);
+    draft.run.set_code = Some("FDN".to_string());
+    assert_eq!(set_label(&draft).as_deref(), Some("FDN"));
+}

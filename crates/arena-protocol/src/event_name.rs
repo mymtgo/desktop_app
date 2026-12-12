@@ -35,9 +35,17 @@ pub fn commander_format_code(deck_format: &str) -> Option<String> {
     }
 }
 
+/// The set code an Arena Cube event takes in place of a set: its format
+/// code is `DARENACUBE` (`S6ARENACUBE` for sealed), named the way MTGO names
+/// a draft that is not one set (`DINSCUBE`).
+pub const ARENA_CUBE_CODE: &str = "ARENACUBE";
+
+/// What an Arena Cube run and its set read as.
+pub const ARENA_CUBE_NAME: &str = "Arena Cube";
+
 /// Reads a Brawl queue name, a constructed queue name or a limited event
-/// name. Anything else (direct challenges, cubes and events without a set)
-/// is `None`.
+/// name. Anything else (direct challenges and events without a set) is
+/// `None`.
 pub fn parse_event_name(name: &str) -> Option<EventName> {
     parse_brawl(name)
         .or_else(|| parse_constructed(name))
@@ -103,7 +111,9 @@ fn parse_constructed(name: &str) -> Option<EventName> {
 /// A limited event: a part that is `Sealed` or ends in it, or else ends in
 /// `Draft` (`PremierDraft`, `QuickDraft`, `TradDraft`, `TradSealed`), and a
 /// set code part: 2 to 5 capitals and digits with a capital
-/// (`ArenaDirect_EOE_Play_Sealed_20261106` is EOE sealed).
+/// (`ArenaDirect_EOE_Play_Sealed_20261106` is EOE sealed). Arena Cube
+/// (`CubeDraft_Arena_20220812`) names no set: an event whose draft or sealed
+/// part holds `Cube` and that names no set takes `ARENA_CUBE_CODE`.
 fn parse_limited(name: &str) -> Option<EventName> {
     let parts: Vec<&str> = name.split('_').collect();
     let sealed = parts.iter().any(|part| part.ends_with("Sealed"));
@@ -111,9 +121,18 @@ fn parse_limited(name: &str) -> Option<EventName> {
     if !sealed && !draft {
         return None;
     }
-    let set = parts.iter().skip(1).find(|part| is_set_code(part))?;
+    let cube = parts
+        .iter()
+        .any(|part| part.contains("Cube") && (part.ends_with("Draft") || part.ends_with("Sealed")));
+    let set = match parts.iter().skip(1).find(|part| is_set_code(part)) {
+        Some(set) => *set,
+        None if cube => ARENA_CUBE_CODE,
+        None => return None,
+    };
     let format_code = if sealed {
         format!("S6{set}")
+    } else if set == ARENA_CUBE_CODE {
+        format!("D{set}")
     } else {
         format!("D{set}{set}{set}")
     };
@@ -168,6 +187,24 @@ mod tests {
             Some("S6FRA".to_string())
         );
         assert_eq!(limited("Sealed_FDN_Play"), Some("S6FDN".to_string()));
+    }
+
+    #[test]
+    fn arena_cube_is_a_limited_event() {
+        // The real name: `CubeDraft_Arena_20220812` (17Lands tooling).
+        assert_eq!(
+            limited("CubeDraft_Arena_20260101"),
+            Some("DARENACUBE".to_string())
+        );
+        assert_eq!(
+            limited("TradCubeDraft_Arena_20260101"),
+            Some("DARENACUBE".to_string())
+        );
+        assert_eq!(
+            limited("CubeSealed_Arena_20260101"),
+            Some("S6ARENACUBE".to_string())
+        );
+        assert_eq!(limited("CubeDraft_FDN_x"), Some("DFDNFDNFDN".to_string()));
     }
 
     #[test]
@@ -272,7 +309,6 @@ mod tests {
         assert_eq!(parsed(""), None);
         assert_eq!(parsed("DirectGame"), None);
         assert_eq!(parse_event_name("Traditional_Draft"), None, "no set");
-        assert_eq!(parse_event_name("CubeDraft_Arena_20260101"), None, "no set");
         assert_eq!(parsed("Traditional_"), None);
         assert_eq!(parsed("_Ladder"), None);
     }

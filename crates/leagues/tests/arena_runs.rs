@@ -522,6 +522,8 @@ fn run_names() {
         "Traditional Sealed · FRA"
     );
     assert_eq!(arena_run_name("CubeDraft_FDN_x"), "FDN Draft");
+    assert_eq!(arena_run_name("CubeDraft_Arena_20260101"), "Arena Cube");
+    assert_eq!(arena_run_name("TradCubeDraft_Arena_20260101"), "Arena Cube");
     assert_eq!(arena_run_name("OpenSealed_FDN_x"), "FDN Sealed");
     assert_eq!(arena_run_name("Historic_Play"), "Historic_Play");
 }

@@ -1471,7 +1471,7 @@ mod tests {
 
     #[test]
     fn direct_games_have_no_view() {
-        for event_id in ["DirectGame", "DirectGameBrawl", "CubeDraft_Arena_20260101"] {
+        for event_id in ["DirectGame", "DirectGameBrawl"] {
             let mut projector = ArenaProjector::new();
             let changes = run(
                 &mut projector,
@@ -1613,8 +1613,16 @@ mod tests {
 
     #[test]
     fn a_draft_match_is_a_limited_match_with_no_deck_use() {
+        for (draft, format) in [
+            ("QuickDraft_FDN_20261101", "DFDNFDNFDN"),
+            ("CubeDraft_Arena_20260101", "DARENACUBE"),
+        ] {
+            assert_draft_match(draft, format);
+        }
+    }
+
+    fn assert_draft_match(draft: &str, format: &str) {
         let mut projector = ArenaProjector::new();
-        let draft = "QuickDraft_FDN_20261101";
         let mut set_deck = deck_set();
         if let ArenaEvent::DeckSet { event_name, .. } = &mut set_deck {
             *event_name = draft.to_string();
@@ -1631,7 +1639,7 @@ mod tests {
             ],
         );
         let view = projector.view(MATCH).expect("a draft match has a view");
-        assert_eq!(view.format.as_deref(), Some("DFDNFDNFDN"));
+        assert_eq!(view.format.as_deref(), Some(format), "{draft}");
         assert_eq!(view.match_type.as_deref(), Some("limited"));
         assert_eq!(view.outcome, Outcome::Win);
         assert!(changes.iter().all(|c| c.deck_uses.is_empty()));

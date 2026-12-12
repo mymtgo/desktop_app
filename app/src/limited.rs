@@ -1082,8 +1082,10 @@ fn run_title(run: &LimitedRun) -> String {
 /// (`Vintage Cube` for `C03`), from its matches' `GameStructureCd`.
 fn format_name(run: &LimitedRun) -> Option<String> {
     // An Arena match's game structure is `bo1` or `bo3`, never a format.
+    // Arena Cube's code names no set, so it reads as the cube.
     if leagues::is_arena_run_key(&run.run.key) {
-        return None;
+        return (run.run.set_code.as_deref() == Some(arena_protocol::ARENA_CUBE_CODE))
+            .then(|| arena_protocol::ARENA_CUBE_NAME.to_string());
     }
     run.matches.iter().find_map(|row| {
         limited::format_name(run.run.set_code.as_deref(), row.game_structure.as_deref())

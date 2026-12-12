@@ -2,7 +2,8 @@
 import { LifeBuoy, LineChart, Palette, Sparkles, Wrench } from 'lucide-vue-next'
 
 // What's new in 1.5: MTGO limited sync (#919), chart ranges (#920), deck
-// styles (#922) and turns in games won and lost on Game Stats (#923). It
+// styles (#922), turns in games won and lost on Game Stats (#923) and Arena
+// Cube tracking (#926). It
 // ships on edge as 1.5.0-rc.N first. Grouped, one sentence a point.
 
 // Data, not markup: a long static list compiles to one static block, which
@@ -45,6 +46,7 @@ const groups = [
       'The decks MTGO saves for each draft (named by date and event, ending in -D-01 and so on) count as limited, so they no longer show on the Decks page, the dashboard or Wrapped.',
       'A deck\'s Game Stats page shows turns per game in the games you won and the games you lost.',
       'Draft runs that a 1.4 device pulled as leagues are pulled again as drafts once that device updates.',
+      'Arena Cube drafts are tracked: their matches, decks and runs show like any other Arena draft, as an Arena Cube run on the Limited page.',
     ],
   },
   {

@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use arena_protocol::parse_event_name;
+use arena_protocol::{ARENA_CUBE_CODE, ARENA_CUBE_NAME, parse_event_name};
 use limited::set_code_from_play_format;
 
 use crate::fold::RunState;
@@ -660,13 +660,17 @@ fn module_completes(module: &str) -> bool {
 /// The name of an Arena run, from its event name: `Arena Direct · EOE
 /// Sealed`, `Premier Draft · FRA`, `Quick Draft · FDN`, `Traditional Draft ·
 /// FRA`, `Sealed · FDN`, `Traditional Sealed · FRA`; any other limited event
-/// is its set code and `Draft` or `Sealed` (`FDN Draft`). An event that is
+/// is its set code and `Draft` or `Sealed` (`FDN Draft`); Arena Cube is
+/// `Arena Cube`. An event that is
 /// not limited keeps its name.
 pub fn arena_run_name(event_name: &str) -> String {
     let Some(event) = parse_event_name(event_name).filter(|event| event.limited) else {
         return event_name.to_string();
     };
     let set = set_code_from_play_format(&event.format_code).unwrap_or_default();
+    if set == ARENA_CUBE_CODE {
+        return ARENA_CUBE_NAME.to_string();
+    }
     let kind = if event.format_code.starts_with('S') {
         "Sealed"
     } else {
