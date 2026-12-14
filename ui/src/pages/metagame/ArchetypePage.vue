@@ -42,6 +42,7 @@ import {
   globalNotice,
   globalText,
   metagameKeys,
+  metagameDays,
   metagameLocation,
   searchQuery,
   readRememberedFormat,
@@ -53,6 +54,7 @@ import {
   writeRememberedTimeframe,
   type ArchetypeTab,
 } from '@/lib/metagame'
+import { localDay } from '@/lib/timeframes'
 import { useMatchesPage } from '@/lib/queries'
 
 const route = useRoute()
@@ -114,12 +116,12 @@ watch(
   },
 )
 
-// The shared matches table, scoped to matches against this archetype.
+// The shared matches table, scoped to matches against this archetype in
+// the timeframe, the same window as the record above.
 const matchesPage = ref(1)
-watch(id, () => (matchesPage.value = 1))
+watch([id, timeframe], () => (matchesPage.value = 1))
 const matchQuery = computed<MatchListQuery>(() => ({
-  from: null,
-  to: null,
+  ...metagameDays(timeframe.value, localDay(new Date())),
   result: null,
   kind: null,
   archetype: String(id.value),

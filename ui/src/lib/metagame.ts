@@ -3,6 +3,7 @@ import { computed, ref, type Ref } from 'vue'
 import { commands, type GlobalState, type PlatformView, type MetagameTileView, type SeenCardView, type TileCardView } from '@/bindings'
 import { readStored, writeStored, type KeyValueStorage } from './browserStorage'
 import { unwrap } from './commands'
+import { shiftDay } from './timeframes'
 
 // The Metagame page and the archetype detail (archetypes spec sections 9
 // and 10). The numbers come from the backend; this file formats them.
@@ -15,6 +16,17 @@ export const TIMEFRAMES = ['last30', 'last7', 'alltime'] as const
 
 function isTimeframe(value: unknown): value is string {
   return typeof value === 'string' && (TIMEFRAMES as readonly string[]).includes(value)
+}
+
+/**
+ * The local days a timeframe counts, as the backend's `metagame_window`
+ * reads them: the last 7 or 30 days up to `today`, today included; no days
+ * for all time. The archetype page's matches table filters by them.
+ */
+export function metagameDays(timeframe: string, today: string): { from: string | null; to: string | null } {
+  const days = timeframe === 'last7' ? 7 : timeframe === 'last30' ? 30 : null
+  if (days === null) return { from: null, to: null }
+  return { from: shiftDay(today, 1 - days), to: today }
 }
 
 /**

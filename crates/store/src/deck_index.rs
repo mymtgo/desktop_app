@@ -59,9 +59,10 @@ pub struct DeckArchetypeOption {
     /// The archetypes format key (`modern`); `None` for a fallback.
     pub format: Option<String>,
     pub deck_count: u32,
-    /// The decks' listed complete matches, draws counted as played.
+    /// The decks' listed complete matches in the range, draws counted as
+    /// played.
     pub record: Record,
-    /// When the last of those matches started; `None` if never played.
+    /// When the last of those matches started; `None` if none did.
     pub last_played_at: Option<i64>,
     /// The player's own archetype, not MyMTGO's (a row the offline
     /// download holds as Custom is MyMTGO's).
@@ -69,13 +70,15 @@ pub struct DeckArchetypeOption {
 }
 
 /// The sidebar's archetype rows: every archetype a deck in scope has, with
-/// the decks and their complete matches (0.x
-/// `BuildDeckSidebarOptions::archetypeOptions`). The most complete matches
-/// come first; ties go to the one played last, then by name in any case,
+/// the decks and their complete matches that started in `range` (0.x
+/// `BuildDeckSidebarOptions::archetypeOptions`, which was all time). An
+/// archetype without a match in the range keeps its row. The most complete
+/// matches come first; ties go to the one played last, then by name in any case,
 /// then format (0.x sorted by name only).
 pub fn archetype_options(
     conn: &Connection,
     scope: &DeckScope,
+    range: Range,
 ) -> Result<Vec<DeckArchetypeOption>, StoreError> {
     let sql = format!(
         "WITH per_version AS (
@@ -84,6 +87,7 @@ pub fn archetype_options(
            MAX(m.started_at) AS last_played
     FROM listed_matches m
     WHERE m.state = 'complete' AND m.deck_version_id IS NOT NULL
+      AND m.started_at BETWEEN ?5 AND ?6
     GROUP BY m.deck_version_id)
 SELECT a.id, a.name, a.color_identity, a.format, COUNT(DISTINCT d.id),
        COALESCE(SUM(pv.wins), 0), COALESCE(SUM(pv.losses), 0), COALESCE(SUM(pv.total), 0),
@@ -96,8 +100,17 @@ WHERE {in_scope}
 GROUP BY a.id",
         in_scope = scope_sql()
     );
+    let (account, format, hide_archived, platform) = bind(scope);
+    let values = params![
+        account,
+        format,
+        hide_archived,
+        platform,
+        range.from_ms,
+        range.to_ms
+    ];
     let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(bind(scope), |row| {
+    let rows = stmt.query_map(values, |row| {
         let colors: Option<String> = row.get(2)?;
         Ok(DeckArchetypeOption {
             id: row.get(0)?,
@@ -558,7 +571,7 @@ mod tests {
         crate::test_support::move_deck_to_arena(&conn, arena);
         crate::test_support::move_deck_to_arena(&conn, arena_plain);
 
-        let options = archetype_options(&conn, &everything()).expect("options");
+        let options = archetype_options(&conn, &everything(), Range::all_time()).expect("options");
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].deck_count, 1);
         assert_eq!(options[0].record.total, 1);
@@ -577,7 +590,7 @@ mod tests {
             platform: Platform::Arena,
             ..everything()
         };
-        let options = archetype_options(&conn, &arena_scope).expect("options");
+        let options = archetype_options(&conn, &arena_scope, Range::all_time()).expect("options");
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].deck_count, 1);
         assert_eq!(options[0].record.total, 2);
@@ -611,7 +624,7 @@ mod tests {
         played_deck(&conn, Some(qtron), "CMODERN", [6, 4, 0]);
         played_deck(&conn, Some(qtron), "CMODERN", [1, 1, 2]);
 
-        let options = archetype_options(&conn, &everything()).expect("options");
+        let options = archetype_options(&conn, &everything(), Range::all_time()).expect("options");
         assert_eq!(options.len(), 1);
         let row = &options[0];
         assert_eq!(row.id, qtron);
@@ -652,11 +665,12 @@ mod tests {
         for id in [own, server, held] {
             deck(&conn, None, "CMODERN", Some(id));
         }
-        let mut custom: Vec<(i64, bool)> = archetype_options(&conn, &everything())
-            .expect("options")
-            .into_iter()
-            .map(|row| (row.id, row.custom))
-            .collect();
+        let mut custom: Vec<(i64, bool)> =
+            archetype_options(&conn, &everything(), Range::all_time())
+                .expect("options")
+                .into_iter()
+                .map(|row| (row.id, row.custom))
+                .collect();
         custom.sort();
         assert_eq!(custom, vec![(own, true), (server, false), (held, false)]);
     }
@@ -670,7 +684,7 @@ mod tests {
         let version = version(&conn, deck(&conn, None, "CMODERN", Some(qburn)));
         played(&conn, version, "in_progress", "win", MARCH_15);
 
-        let row = &archetype_options(&conn, &everything()).expect("options")[0];
+        let row = &archetype_options(&conn, &everything(), Range::all_time()).expect("options")[0];
         assert_eq!(row.deck_count, 1);
         assert_eq!(row.record.total, 0);
         assert_eq!(row.record.win_rate, 0);
@@ -694,7 +708,7 @@ mod tests {
             deck(&conn, None, format, Some(archetype));
         }
 
-        let rows: Vec<String> = archetype_options(&conn, &everything())
+        let rows: Vec<String> = archetype_options(&conn, &everything(), Range::all_time())
             .expect("options")
             .into_iter()
             .map(|row| format!("{}/{}", row.name, row.format.unwrap_or_default()))
@@ -743,7 +757,7 @@ mod tests {
         played(&conn, zoo, "in_progress", "win", MARCH_15 + 5_000);
         deck(&conn, None, "CMODERN", Some(qaffinity));
 
-        let rows: Vec<String> = archetype_options(&conn, &everything())
+        let rows: Vec<String> = archetype_options(&conn, &everything(), Range::all_time())
             .expect("options")
             .into_iter()
             .map(|row| row.name)
@@ -765,7 +779,7 @@ mod tests {
         deck(&conn, None, "CLEGACY", Some(qlegacy));
         deck(&conn, None, "Limited", Some(qmodern));
 
-        let options = archetype_options(&conn, &modern()).expect("options");
+        let options = archetype_options(&conn, &modern(), Range::all_time()).expect("options");
         assert_eq!(options.len(), 1);
         assert_eq!(options[0].name, "Qmodern tron");
         assert_eq!(options[0].deck_count, 1);
@@ -844,7 +858,7 @@ mod tests {
         )
         .expect("header")
         .expect("decks");
-        let sidebar = archetype_options(&conn, &everything()).expect("options");
+        let sidebar = archetype_options(&conn, &everything(), Range::all_time()).expect("options");
         let row = sidebar.iter().find(|row| row.id == mine).expect("row");
         assert_eq!(
             header.archetype.as_ref().map(|a| a.name.as_str()),
@@ -857,6 +871,37 @@ mod tests {
     }
 
     // "picks best and worst matchups by win rate with a three match floor".
+    // A date range narrows the sidebar rows and the header alike: the
+    // sidebar is never lifetime while the header is ranged.
+    #[test]
+    fn a_range_narrows_the_sidebar_rows_like_the_header() {
+        let (_dir, conn) = db("index-sidebar-range");
+        let mine = archetype(&conn, "Qesper blink", "modern", None);
+        let opponent = archetype(&conn, "Qopponent", "modern", None);
+        let one = version(&conn, deck(&conn, None, "CMODERN", Some(mine)));
+        seed_matchup(&conn, one, opponent, "win");
+        let april = MARCH_15 + 30 * 86_400_000;
+        against(&conn, one, opponent, "loss", april, &[g("loss", true)]);
+        against(&conn, one, opponent, "loss", april, &[g("loss", true)]);
+
+        let march = Range {
+            from_ms: MARCH_15 - 86_400_000,
+            to_ms: MARCH_15 + 86_400_000,
+        };
+        let header = archetype_header(&conn, &everything(), DeckArchetypeFilter::Is(mine), march)
+            .expect("header")
+            .expect("decks");
+        let sidebar = archetype_options(&conn, &everything(), march).expect("options");
+        let row = sidebar.iter().find(|row| row.id == mine).expect("row");
+        assert_eq!(header.record, row.record);
+        assert_eq!((row.record.total, row.record.wins), (1, 1));
+        assert_eq!(row.last_played_at, Some(MARCH_15));
+
+        let lifetime = archetype_options(&conn, &everything(), Range::all_time()).expect("options");
+        let row = lifetime.iter().find(|row| row.id == mine).expect("row");
+        assert_eq!((row.record.total, row.record.losses), (3, 2));
+    }
+
     #[test]
     fn the_header_names_the_best_and_worst_matchups() {
         let (_dir, conn) = db("index-header-matchups");

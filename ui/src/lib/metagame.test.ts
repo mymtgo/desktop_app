@@ -6,6 +6,7 @@ import {
   rankIconFile,
   windowLabel,
   metagameKeys,
+  metagameDays,
   METAGAME_FORMAT_KEY,
   METAGAME_TIMEFRAME_KEY,
   archetypeLocation,
@@ -311,5 +312,16 @@ describe('the window label', () => {
     expect(windowLabel(true, months, '2026-09', 'Last 30 days')).toBe('2026-09')
     expect(windowLabel(true, months, null, 'Last 30 days')).toBe('Last 30 days')
     expect(windowLabel(false, months, '2026-11', 'Last 30 days')).toBe('Last 30 days')
+  })
+})
+
+describe('metagameDays', () => {
+  it('gives the local days the backend window counts, today included', () => {
+    expect(metagameDays('last7', '2026-12-14')).toEqual({ from: '2026-12-08', to: '2026-12-14' })
+    expect(metagameDays('last30', '2026-12-14')).toEqual({ from: '2026-11-15', to: '2026-12-14' })
+  })
+
+  it('gives no days for all time', () => {
+    expect(metagameDays('alltime', '2026-12-14')).toEqual({ from: null, to: null })
   })
 })

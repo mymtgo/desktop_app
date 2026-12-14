@@ -458,14 +458,14 @@ pub fn filter_key(filter: Option<DeckArchetypeFilter>) -> Option<String> {
 
 /// The sidebar and header of the deck index over `scope` (0.x
 /// `GetDeckIndexSharedProps`). The format options come from the deck list.
-/// The header counts the matches in `range`; the sidebar stays all time.
+/// The header and the sidebar rows count the matches in `range`.
 pub fn index_shell(
     conn: &Connection,
     scope: &DeckScope,
     filter: Option<DeckArchetypeFilter>,
     range: Range,
 ) -> Result<DeckIndexShellView, CommandError> {
-    let archetype_options = deck_index::archetype_options(conn, scope).map_err(storage)?;
+    let archetype_options = deck_index::archetype_options(conn, scope, range).map_err(storage)?;
     let unclassified_count = deck_index::unclassified_count(conn, scope).map_err(storage)?;
     let archetype_header = match filter {
         Some(filter) => deck_index::archetype_header(conn, scope, filter, range)
@@ -1816,7 +1816,7 @@ mod tests {
         .expect("shell");
         let header = elsewhen.archetype_header.as_ref().expect("header");
         assert_eq!((header.deck_count, header.record.total), (2, 0));
-        assert_eq!(elsewhen.archetype_options[0].record.total, 2);
+        assert_eq!(elsewhen.archetype_options[0].record.total, 0);
 
         let trends = archetype_trends(
             &conn,
